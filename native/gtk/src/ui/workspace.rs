@@ -388,6 +388,7 @@ pub struct WorkspaceCallbacks {
     pub save: Rc<dyn Fn(String) -> bool>,
     pub force_save: Rc<dyn Fn(String) -> bool>,
     pub select_file: Rc<dyn Fn(String)>,
+    pub reload_file: Rc<dyn Fn(String)>,
     pub create_file: Rc<dyn Fn()>,
     pub create_folder: Rc<dyn Fn()>,
     pub import_files: Rc<dyn Fn()>,
@@ -498,7 +499,7 @@ impl WorkspaceView {
         home.set_tooltip_text(Some("Back to projects"));
         let open_project = icon_button("folder-open-symbolic", "Open project");
         let sidebar_toggle = icon_button("sidebar-show-symbolic", "Toggle file tree (Ctrl+\\)");
-        let project_label = gtk::Label::new(Some("Vault"));
+        let project_label = gtk::Label::new(Some("Project"));
         project_label.add_css_class("eyebrow");
         project_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         project_label.set_hexpand(true);
@@ -636,7 +637,7 @@ impl WorkspaceView {
         files_title.set_hexpand(true);
         let new_file = icon_button("document-new-symbolic", "New file");
         let new_folder = icon_button("folder-new-symbolic", "New folder");
-        let import_files = icon_button("document-open-symbolic", "Import files into vault");
+        let import_files = icon_button("document-open-symbolic", "Import files into project");
         let hidden = icon_button("view-reveal-symbolic", "Toggle hidden files");
         sidebar_header.append(&files_title);
         sidebar_header.append(&new_file);
@@ -1500,13 +1501,9 @@ impl WorkspaceView {
             }
         });
         reload.connect_clicked({
-            let conflict_revealer = conflict_revealer.clone();
-            let callback = callbacks.select_file.clone();
+            let callback = callbacks.reload_file.clone();
             let conflict_path = conflict_path.clone();
-            move |_| {
-                callback(conflict_path.text().to_string());
-                conflict_revealer.set_reveal_child(false);
-            }
+            move |_| callback(conflict_path.text().to_string())
         });
         diagnostics_list.connect_row_activated({
             let locations = diagnostic_locations.clone();
@@ -1991,7 +1988,24 @@ impl WorkspaceView {
         self.select_file_row(selected_path);
     }
 
+    pub fn clear_document_preview(&self) {
+        self.set_source_map(None);
+        self.set_preview_files(&[]);
+        self.page_label.set_text("");
+        self.set_compile_status("");
+    }
+
+    pub fn show_empty_project(&self) {
+        self.show_text_file("", "");
+        self.editor.set_editable(false);
+        self.file_label.set_text("No file open");
+        self.save_label.set_text("");
+        self.clear_document_preview();
+        self.set_compile_status("Select a file or create one to start editing");
+    }
+
     pub fn show_text_file(&self, path: &str, contents: &str) {
+        self.conflict_revealer.set_reveal_child(false);
         self.dismiss_save_confirmation();
         self.editor_tools.set_file(path);
         self.cancel_pending_compile();
@@ -2044,6 +2058,7 @@ impl WorkspaceView {
     }
 
     pub fn set_current_path(&self, path: &str) {
+        self.editor_tools.set_file(path);
         self.file_label.set_text(path);
         self.select_file_row(path);
     }
@@ -2069,6 +2084,7 @@ impl WorkspaceView {
     }
 
     pub fn mark_saved(&self) {
+        self.conflict_revealer.set_reveal_child(false);
         cancel_timer(&self.pending_save);
         self.buffer.set_modified(false);
         self.dirty.set(false);
@@ -2124,8 +2140,17 @@ impl WorkspaceView {
     }
 
     pub fn save_before_navigation(&self) -> bool {
+        if !self.save_pending_edits() {
+            return false;
+        }
         self.cancel_pending_compile();
+        true
+    }
+
+    /// Operations that keep the document open must leave its preview timer running.
+    pub fn save_pending_edits(&self) -> bool {
         if self.dirty.get() && self.editor.is_editable() {
+            cancel_timer(&self.pending_save);
             return (self.callbacks.save)(self.source_text());
         }
         true
@@ -4162,7 +4187,7 @@ fn build_search_dialog(
     modes.append(&commands);
     root.append(&modes);
     let entry = gtk::SearchEntry::new();
-    entry.set_placeholder_text(Some("Search the vault or run a command…"));
+    entry.set_placeholder_text(Some("Search the project or run a command…"));
     root.append(&entry);
     let results = gtk::ListBox::new();
     let result_paths = Rc::new(RefCell::new(Vec::<
@@ -4365,6 +4390,7 @@ mod tests {
                 },
                 force_save: Rc::new(|_| true),
                 select_file: path_noop.clone(),
+                reload_file: path_noop.clone(),
                 create_file: noop.clone(),
                 create_folder: noop.clone(),
                 import_files: noop.clone(),
@@ -4852,6 +4878,7 @@ mod tests {
                 save: Rc::new(|_| true),
                 force_save: Rc::new(|_| true),
                 select_file: path_noop.clone(),
+                reload_file: path_noop.clone(),
                 create_file: noop.clone(),
                 create_folder: noop.clone(),
                 import_files: noop.clone(),
@@ -5564,6 +5591,7 @@ mod tests {
                 save: Rc::new(|_| true),
                 force_save: Rc::new(|_| true),
                 select_file: path_noop.clone(),
+                reload_file: path_noop.clone(),
                 create_file: noop.clone(),
                 create_folder: noop.clone(),
                 import_files: noop.clone(),
@@ -6024,6 +6052,7 @@ mod tests {
                 save: Rc::new(|_| true),
                 force_save: Rc::new(|_| true),
                 select_file: path_noop.clone(),
+                reload_file: path_noop.clone(),
                 create_file: noop.clone(),
                 create_folder: noop.clone(),
                 import_files: noop.clone(),

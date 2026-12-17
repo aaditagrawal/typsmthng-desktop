@@ -58,10 +58,40 @@ pub fn launch(options: LaunchOptions) -> glib::ExitCode {
         .build()
         .upcast();
 
+    // GtkFileDialog creates its own toplevel outside the application's
+    // window list. Capture Quit there too, before focused widgets handle it.
+    application.connect_startup(|application| {
+        let application = application.downgrade();
+        let (quit, modifiers) = gtk::accelerator_parse("<Primary>q").expect("quit shortcut");
+        gtk::Window::toplevels().connect_items_changed(move |windows, start, _, count| {
+            for index in start..start + count {
+                let Some(window) = windows.item(index).and_downcast::<gtk::Window>() else {
+                    continue;
+                };
+                let keys = gtk::EventControllerKey::new();
+                keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+                let application = application.clone();
+                keys.connect_key_pressed(move |_, key, _, state| {
+                    if key.to_lower() == quit
+                        && (state & gtk::accelerator_get_default_mod_mask()) == modifiers
+                    {
+                        if let Some(application) = application.upgrade() {
+                            application.activate_action("quit", None);
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    glib::Propagation::Proceed
+                });
+                window.add_controller(keys);
+            }
+        });
+    });
+
     application.connect_activate({
         let options = options.clone();
         move |application| {
-            if application.active_window().is_some() {
+            if let Some(window) = application.active_window() {
+                window.present();
                 return;
             }
             super::install_css();
@@ -100,6 +130,7 @@ struct AppController {
     application: gtk::Application,
     window: gtk::ApplicationWindow,
     stack: gtk::Stack,
+    notifications: adw::ToastOverlay,
     update_button: gtk::Button,
     update_phase: Cell<UpdatePhase>,
     update_progress: Cell<(u64, Option<u64>)>,
@@ -114,6 +145,9 @@ struct AppController {
     current_file: RefCell<Option<String>>,
     disk_baseline: RefCell<Option<(String, String)>>,
     compiled_main: RefCell<Option<String>>,
+    compiled_revision: Cell<Option<(u64, u64)>>,
+    pending_exports: Cell<usize>,
+    quit_after_export: Cell<bool>,
     home: RefCell<Option<HomeView>>,
     workspace: RefCell<Option<WorkspaceView>>,
     presentation: RefCell<Option<PresentationController>>,
@@ -235,7 +269,9 @@ impl AppController {
         app_menu.set_menu_model(Some(&menu));
         header.pack_end(&app_menu);
         toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&stack));
+        let notifications = adw::ToastOverlay::new();
+        notifications.set_child(Some(&stack));
+        toolbar.set_content(Some(&notifications));
         native_window.set_content(Some(&toolbar));
 
         let controller = Rc::new(Self {
@@ -243,6 +279,7 @@ impl AppController {
             application: application.clone(),
             window,
             stack,
+            notifications,
             update_button,
             update_phase: Cell::new(UpdatePhase::Idle),
             update_progress: Cell::new((0, None)),
@@ -257,6 +294,9 @@ impl AppController {
             current_file: RefCell::new(None),
             disk_baseline: RefCell::new(None),
             compiled_main: RefCell::new(None),
+            compiled_revision: Cell::new(None),
+            pending_exports: Cell::new(0),
+            quit_after_export: Cell::new(false),
             home: RefCell::new(None),
             workspace: RefCell::new(None),
             presentation: RefCell::new(None),
@@ -291,6 +331,7 @@ impl AppController {
         });
         controller.install_views();
         controller.install_actions();
+        controller.show_home();
         if smoke {
             let count = std::env::var("TYPSMTHNG_SMOKE_PROJECTS")
                 .ok()
@@ -385,8 +426,6 @@ impl AppController {
             .filter(|path| path.is_dir())
         {
             controller.open_project(&path, None);
-        } else {
-            controller.show_home();
         }
 
         if !smoke {
@@ -686,6 +725,7 @@ impl AppController {
                 save: callback1_result(&weak, Self::save_current),
                 force_save: callback1_result(&weak, Self::force_save_current),
                 select_file: callback1(&weak, Self::select_file),
+                reload_file: callback1(&weak, Self::load_file),
                 create_file: callback0(&weak, Self::prompt_create_file),
                 create_folder: callback0(&weak, Self::prompt_create_folder),
                 import_files: callback0(&weak, Self::import_files),
@@ -697,7 +737,7 @@ impl AppController {
                 trash_path: callback1(&weak, Self::trash_path),
                 reveal_path: callback1(&weak, Self::reveal_path),
                 open_external: callback1(&weak, Self::open_external),
-                preview_asset: callback1(&weak, Self::preview_asset),
+                preview_asset: callback1(&weak, Self::select_file),
                 check_update: callback0(&weak, Self::check_update),
                 export_pdf: callback0(&weak, Self::export_pdf),
                 export_document: callback0(&weak, Self::choose_document_export),
@@ -822,9 +862,7 @@ impl AppController {
                 workspace.toggle_minimap();
             }
         });
-        self.add_action("quit", &["<Primary>q"], |this| {
-            this.window.close();
-        });
+        self.add_action("quit", &["<Primary>q"], Self::request_quit);
         self.add_action(
             "present",
             &["F5", "<Primary><Shift>p"],
@@ -839,34 +877,48 @@ impl AppController {
         self.window.connect_close_request({
             let weak = Rc::downgrade(self);
             move |_| {
-                if let Some(this) = weak.upgrade() {
-                    if this.update_phase.get() == UpdatePhase::Installing {
-                        return glib::Propagation::Stop;
-                    }
-                    if this
-                        .workspace
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|workspace| !workspace.save_before_navigation())
-                    {
-                        return glib::Propagation::Stop;
-                    }
-                    if let Some(presentation) = this.presentation.borrow().as_ref() {
-                        if !presentation.end() {
-                            return glib::Propagation::Stop;
-                        }
-                    }
-                    if let Some(store) = &this.state_store {
-                        let _ = store.save_window_state(BackendWindowState {
-                            width: this.window.width(),
-                            height: this.window.height(),
-                            maximized: this.window.is_maximized(),
-                        });
-                    }
+                if weak.upgrade().is_none_or(|this| this.prepare_to_quit()) {
+                    glib::Propagation::Proceed
+                } else {
+                    glib::Propagation::Stop
                 }
-                glib::Propagation::Proceed
             }
         });
+    }
+
+    fn prepare_to_quit(&self) -> bool {
+        if self.pending_exports.get() > 0 {
+            self.quit_after_export.set(true);
+            self.export_status("Waiting for export before quitting…");
+            return false;
+        }
+        if self.update_phase.get() == UpdatePhase::Installing
+            || self
+                .workspace
+                .borrow()
+                .as_ref()
+                .is_some_and(|view| !view.save_before_navigation())
+            || !self.end_active_presentation()
+        {
+            return false;
+        }
+        if let Some(store) = &self.state_store {
+            let _ = store.save_window_state(BackendWindowState {
+                width: self.window.width(),
+                height: self.window.height(),
+                maximized: self.window.is_maximized(),
+            });
+        }
+        true
+    }
+
+    fn request_quit(&self) {
+        // Adwaita can consume a window close to dismiss only the top dialog.
+        // An explicit Quit must first run the same save checks in every view.
+        if self.prepare_to_quit() {
+            self.window.destroy();
+            self.application.quit();
+        }
     }
 
     fn add_action(self: &Rc<Self>, name: &str, accelerators: &[&str], activate: fn(&Self)) {
@@ -882,7 +934,40 @@ impl AppController {
             .set_accels_for_action(&format!("app.{name}"), accelerators);
     }
 
+    fn set_workspace_actions(&self, enabled: bool) {
+        for name in [
+            "save",
+            "jump-to-preview",
+            "compile",
+            "export",
+            "export-document",
+            "export-project",
+            "search",
+            "find",
+            "sidebar",
+            "comment",
+            "format-document",
+            "duplicate-line",
+            "view-source",
+            "view-split",
+            "view-preview",
+            "minimap",
+            "present",
+            "presenter",
+            "home",
+        ] {
+            if let Some(action) = self
+                .application
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(enabled);
+            }
+        }
+    }
+
     fn show_home(&self) {
+        self.set_workspace_actions(false);
         self.stack.set_visible_child_name("home");
         self.window.set_title(Some("typsmthng"));
     }
@@ -907,6 +992,9 @@ impl AppController {
         if let Some(workspace) = self.workspace.borrow().as_ref() {
             workspace.cancel_pending_compile();
         }
+        self.watcher.replace(None);
+        self.compiled_main.replace(None);
+        self.compiled_revision.set(None);
         self.project.replace(None);
         self.current_file.replace(None);
         self.disk_baseline.replace(None);
@@ -928,15 +1016,9 @@ impl AppController {
 
     fn open_project(&self, root: &Path, selected: Option<String>) {
         if let Some(workspace) = self.workspace.borrow().as_ref() {
-            if !workspace.save_before_navigation() {
+            if !workspace.save_pending_edits() {
                 return;
             }
-        }
-        self.compile_generation
-            .set(self.compile_generation.get().wrapping_add(1));
-        self.pending_compile_source.replace(None);
-        if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
-            cancel.store(true, Ordering::Relaxed);
         }
         match Project::open(root) {
             Ok(project) => {
@@ -950,12 +1032,10 @@ impl AppController {
                             .into_iter()
                             .find(|item| item.root_path == project.root())
                     });
-                self.hidden_files.replace(
-                    recent
-                        .as_ref()
-                        .is_some_and(|item| item.hidden_files_visible),
-                );
-                let entries = match project.entries(*self.hidden_files.borrow()) {
+                let show_hidden = recent
+                    .as_ref()
+                    .is_some_and(|item| item.hidden_files_visible);
+                let entries = match project.entries(show_hidden) {
                     Ok(entries) => entries,
                     Err(error) => {
                         self.show_error("Could not read project", &error.to_string());
@@ -967,8 +1047,17 @@ impl AppController {
                     .filter(|entry| entry.kind == EntryKind::File)
                     .count();
                 let main = selected
-                    .or_else(|| recent.and_then(|item| item.last_file_path))
+                    .or_else(|| {
+                        recent.and_then(|item| item.last_file_path).filter(|path| {
+                            entries
+                                .iter()
+                                .any(|entry| entry.kind == EntryKind::File && entry.path == *path)
+                        })
+                    })
                     .or_else(|| project.resolve_main_file(None).ok());
+                if !self.end_active_presentation() {
+                    return;
+                }
                 if let Some(store) = &self.state_store {
                     if let Err(error) = store.upsert_recent(
                         project.root(),
@@ -999,7 +1088,14 @@ impl AppController {
                     .set_project_root(project.root());
                 self.compile_generation
                     .set(self.compile_generation.get().wrapping_add(1));
+                self.pending_compile_source.replace(None);
+                if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 self.compiled_main.replace(None);
+                self.compiled_revision.set(None);
+                self.current_file.replace(None);
+                self.hidden_files.replace(show_hidden);
                 self.project.replace(Some(project));
                 self.disk_baseline.replace(None);
                 self.watcher.replace(ExternalWatcher::new(root).ok());
@@ -1009,7 +1105,11 @@ impl AppController {
                     .unwrap()
                     .set_project(&name, &rows);
                 self.stack.set_visible_child_name("workspace");
+                self.set_workspace_actions(true);
                 self.window.set_title(Some(&format!("{name} — typsmthng")));
+                if let Some(workspace) = self.workspace.borrow().as_ref() {
+                    workspace.show_empty_project();
+                }
                 if let Some(path) = main {
                     self.select_file(path);
                 }
@@ -1095,18 +1195,40 @@ impl AppController {
             }
             return;
         }
+        // Activating a diagnostic, search result or the active row is navigation,
+        // never permission to replace an unsaved buffer with the on-disk file.
+        if self.current_file.borrow().as_deref() == Some(&path) {
+            if let Some(workspace) = self.workspace.borrow().as_ref() {
+                workspace.editor.grab_focus();
+            }
+            return;
+        }
+        if self
+            .workspace
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| !view.save_pending_edits())
+        {
+            return;
+        }
+        self.load_file(path);
+    }
+
+    fn load_file(&self, path: String) {
         let Some(project) = self.project.borrow().clone() else {
             return;
         };
-        if self.current_file.borrow().as_deref() != Some(path.as_str()) {
-            if let Some(workspace) = self.workspace.borrow().as_ref() {
-                if !workspace.save_before_navigation() {
-                    return;
-                }
-            }
-        }
         match project.read_file(&path) {
             Ok(file) => {
+                if self.current_file.borrow().as_deref() != Some(&path) {
+                    if !self.end_active_presentation() {
+                        return;
+                    }
+                    if let Some(workspace) = self.workspace.borrow().as_ref() {
+                        workspace.clear_document_preview();
+                    }
+                    self.compiled_main.replace(None);
+                }
                 // A queued source belongs to the previous buffer. In particular,
                 // opening an asset must never save that source over the asset.
                 self.pending_compile_source.replace(None);
@@ -1137,11 +1259,10 @@ impl AppController {
                     }
                     FileContent::Binary(_) => {
                         self.disk_baseline.replace(None);
-                        self.workspace
-                            .borrow()
-                            .as_ref()
-                            .unwrap()
-                            .show_binary_file(&project.root().join(&path));
+                        if let Some(workspace) = self.workspace.borrow().as_ref() {
+                            workspace.show_binary_file(&project.root().join(&path));
+                            workspace.set_current_path(&path);
+                        }
                     }
                 }
                 self.refresh_project_files();
@@ -1436,6 +1557,8 @@ impl AppController {
         } = preview;
         self.render_cache.replace(Some(cache));
         self.compiled_main.replace(Some(finished.main.clone()));
+        self.compiled_revision
+            .set(Some((finished.generation, finished.revision)));
         workspace.set_source_map(finished.source_map);
         workspace.set_compiled_preview(&paths, &finished.main);
         workspace.set_compile_status(&format!("Compiled in {} ms", output.elapsed.as_millis()));
@@ -1698,7 +1821,7 @@ impl AppController {
             return;
         };
         if let Some(workspace) = self.workspace.borrow().as_ref() {
-            if !workspace.save_before_navigation() {
+            if !workspace.save_pending_edits() {
                 return;
             }
         }
@@ -1733,6 +1856,7 @@ impl AppController {
                 cancellation.store(true, Ordering::Relaxed);
             }
         });
+        self.begin_export();
         progress.present(Some(&self.window));
         let google_fonts = self.settings.borrow().google_fonts;
         let source = project
@@ -1766,34 +1890,18 @@ impl AppController {
                     progress.force_close();
                     if let Some(this) = weak.upgrade() {
                         if cancelled {
-                            if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                workspace.set_compile_status("Export cancelled");
-                            }
-                            return glib::ControlFlow::Break;
-                        }
-                        match result {
-                            Ok(output) => {
-                                if let Some(artifact) = output.artifact {
-                                    this.choose_export_destination(&project_name, artifact);
-                                    if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                        workspace.set_compile_status(&format!(
-                                            "{} rendered in {} ms",
-                                            format.label(),
-                                            output.elapsed.as_millis()
-                                        ));
+                            this.finish_export(Ok(None));
+                        } else {
+                            match result {
+                                Ok(output) => match output.artifact {
+                                    Some(artifact) => {
+                                        this.choose_export_destination(&project_name, artifact)
                                     }
-                                } else {
-                                    if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                        workspace.set_compile_status("Export failed");
+                                    None => {
+                                        this.finish_export(Err(output.stderr.trim().to_owned()))
                                     }
-                                    this.show_error("Export failed", output.stderr.trim());
-                                }
-                            }
-                            Err(error) => {
-                                if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                    workspace.set_compile_status("Export failed");
-                                }
-                                this.show_error("Export failed", &error.to_string());
+                                },
+                                Err(error) => this.finish_export(Err(error.to_string())),
                             }
                         }
                     }
@@ -1802,10 +1910,84 @@ impl AppController {
                 Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     progress.force_close();
+                    if let Some(this) = weak.upgrade() {
+                        this.finish_export(Err("The export worker stopped unexpectedly.".into()));
+                    }
                     glib::ControlFlow::Break
                 }
             }
         });
+    }
+
+    fn begin_export(&self) {
+        self.pending_exports.set(self.pending_exports.get() + 1);
+    }
+
+    fn export_status(&self, message: &str) {
+        if self.project.borrow().is_some() {
+            if let Some(workspace) = self.workspace.borrow().as_ref() {
+                workspace.set_compile_status(message);
+            }
+        }
+    }
+
+    fn finish_export(&self, result: Result<Option<PathBuf>, String>) {
+        self.pending_exports.set(self.pending_exports.get() - 1);
+        match result {
+            Ok(Some(path)) => {
+                let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                let message = format!("Saved {filename}");
+                self.export_status(&message);
+                let toast = adw::Toast::new(&message);
+                toast.set_use_markup(false);
+                self.notifications.add_toast(toast);
+            }
+            Ok(None) => self.export_status("Export cancelled"),
+            Err(message) => {
+                self.quit_after_export.set(false);
+                self.export_status("Export failed");
+                self.show_error("Export failed", &message);
+            }
+        }
+        if self.pending_exports.get() == 0 && self.quit_after_export.replace(false) {
+            self.request_quit();
+        }
+    }
+
+    fn save_export(
+        &self,
+        title: &str,
+        filename: &str,
+        write: impl FnOnce(&Path) -> Result<(), String> + 'static,
+    ) {
+        let chooser = gtk::FileDialog::builder()
+            .title(title)
+            .accept_label("Export")
+            .build();
+        chooser.set_initial_name(Some(filename));
+        self.export_status("Choose an export destination…");
+        let weak = self.weak();
+        chooser.save(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                let Some(this) = weak.upgrade() else { return };
+                let outcome = match result {
+                    Ok(file) => match file.path() {
+                        Some(path) => write(&path).map(|()| Some(path)),
+                        None => Err("Choose a local folder for this export.".into()),
+                    },
+                    Err(error)
+                        if error.matches(gtk::DialogError::Dismissed)
+                            || error.matches(gtk::DialogError::Cancelled) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                this.finish_export(outcome);
+            },
+        );
     }
 
     fn export_current_project(&self) {
@@ -1814,67 +1996,65 @@ impl AppController {
             return;
         };
         if let Some(workspace) = self.workspace.borrow().as_ref() {
-            if !workspace.save_before_navigation() {
+            if !workspace.save_pending_edits() {
                 return;
             }
         }
-        let chooser = gtk::FileDialog::builder()
-            .title("Export project ZIP")
-            .accept_label("Export")
-            .build();
-        chooser.set_initial_name(Some(&format!("{}.zip", project.name())));
-        chooser.save(Some(&self.window), None::<&gio::Cancellable>, {
-            let weak = self.weak();
-            move |result| {
-                if result.is_ok() {
-                    if let (Some(this), Some(destination)) = (
-                        weak.upgrade(),
-                        result.as_ref().ok().and_then(|file| file.path()),
-                    ) {
-                        if let Err(error) = export_project(&project, destination) {
-                            this.show_error("Could not export project", &error.to_string());
-                        }
-                    }
-                }
-            }
-        });
+        self.begin_export();
+        self.save_export(
+            "Export project ZIP",
+            &format!("{}.zip", project.name()),
+            move |path| {
+                export_project(&project, path)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+        );
     }
 
     fn choose_export_destination(&self, project_name: &str, artifact: ExportArtifact) {
-        let chooser = gtk::FileDialog::builder()
-            .title(format!("Export {}", artifact.format.label()))
-            .accept_label("Export")
-            .build();
-        chooser.set_initial_name(Some(&format!(
-            "{project_name}.{}",
-            artifact.format.extension()
-        )));
-        chooser.save(Some(&self.window), None::<&gio::Cancellable>, {
-            let weak = self.weak();
-            move |result| {
-                if result.is_ok() {
-                    if let Some(path) = result.as_ref().ok().and_then(|file| file.path()) {
-                        if let Err(error) = artifact.save(&path) {
-                            if let Some(this) = weak.upgrade() {
-                                this.show_error("Could not save export", &error.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        self.save_export(
+            &format!("Export {}", artifact.format.label()),
+            &format!("{project_name}.{}", artifact.format.extension()),
+            move |path| artifact.save(path).map_err(|error| error.to_string()),
+        );
+    }
+
+    fn end_active_presentation(&self) -> bool {
+        self.presentation
+            .borrow()
+            .as_ref()
+            .is_none_or(|presentation| presentation.window_count() == 0 || presentation.end())
     }
 
     fn present_single(&self) {
-        if let Some(presentation) = self.presentation.borrow().as_ref() {
-            presentation.start_single();
-        }
-        self.request_presentation_notes();
+        self.start_presentation(false);
     }
 
     fn present_dual(&self) {
+        self.start_presentation(true);
+    }
+
+    fn start_presentation(&self, dual: bool) {
+        let Some(workspace) = self.workspace.borrow().as_ref().cloned() else {
+            return;
+        };
+        let current = (self.compile_generation.get(), workspace.revision());
+        if self.compiled_revision.get() != Some(current) || self.compiled_main.borrow().is_none() {
+            self.show_error("Presentation unavailable",
+                "The current document has no up-to-date preview. Finish compiling or fix the errors, then present again.");
+            return;
+        }
         if let Some(presentation) = self.presentation.borrow().as_ref() {
-            presentation.start_presenter();
+            if presentation.page_count() == 0 {
+                self.show_error("Presentation unavailable", "The document has no pages.");
+                return;
+            }
+            if dual {
+                presentation.start_presenter();
+            } else {
+                presentation.start_single();
+            }
         }
         self.request_presentation_notes();
     }
@@ -1974,7 +2154,7 @@ impl AppController {
 
     fn import_files(&self) {
         let chooser = gtk::FileDialog::builder()
-            .title("Import files into vault")
+            .title("Import files into project")
             .accept_label("Import")
             .build();
 
@@ -2063,21 +2243,25 @@ impl AppController {
                 .workspace
                 .borrow()
                 .as_ref()
-                .is_some_and(|workspace| !workspace.save_before_navigation())
+                .is_some_and(|workspace| !workspace.save_pending_edits())
             {
                 return;
             }
             let Some(project) = this.project.borrow().clone() else {
                 return;
             };
+            if this
+                .current_file
+                .borrow()
+                .as_deref()
+                .is_some_and(|current| is_path_or_descendant(current, &path))
+                && !this.end_active_presentation()
+            {
+                return;
+            }
             match project.rename(&path, &name) {
                 Ok(()) => {
-                    let current = this.current_file.borrow().clone();
-                    if let Some(current) = current {
-                        if let Some(rewritten) = rewrite_descendant_path(&current, &path, &name) {
-                            this.current_file.replace(Some(rewritten));
-                        }
-                    }
+                    this.follow_renamed_path(&path, &name);
                     this.refresh_project_files();
                 }
                 Err(error) => this.show_error("Could not rename path", &error.to_string()),
@@ -2085,12 +2269,38 @@ impl AppController {
         });
     }
 
+    fn follow_renamed_path(&self, from: &str, to: &str) {
+        let Some(current) = self.current_file.borrow().clone() else {
+            return;
+        };
+        let Some(path) = rewrite_descendant_path(&current, from, to) else {
+            return;
+        };
+        self.current_file.replace(Some(path.clone()));
+        if let Some((baseline, _)) = self.disk_baseline.borrow_mut().as_mut() {
+            *baseline = path.clone();
+        }
+        if let Some(workspace) = self.workspace.borrow().as_ref() {
+            if !workspace.is_dirty() {
+                workspace.cancel_pending_compile();
+            }
+            workspace.set_current_path(&path);
+            self.compiled_revision.set(None);
+            self.compile_generation
+                .set(self.compile_generation.get().wrapping_add(1));
+            self.pending_compile_source.replace(None);
+            if path.ends_with(".typ") {
+                workspace.request_compile();
+            }
+        }
+    }
+
     fn move_path(&self, (source, target_directory): (String, String)) {
         if self
             .workspace
             .borrow()
             .as_ref()
-            .is_some_and(|workspace| !workspace.save_before_navigation())
+            .is_some_and(|workspace| !workspace.save_pending_edits())
         {
             return;
         }
@@ -2111,14 +2321,19 @@ impl AppController {
         if target == Path::new(&source) {
             return;
         }
+        if self
+            .current_file
+            .borrow()
+            .as_deref()
+            .is_some_and(|current| is_path_or_descendant(current, &source))
+            && !self.end_active_presentation()
+        {
+            return;
+        }
         match project.rename(&source, &target) {
             Ok(()) => {
                 let target = target.to_string_lossy().into_owned();
-                if let Some(current) = self.current_file.borrow().clone() {
-                    if let Some(rewritten) = rewrite_descendant_path(&current, &source, &target) {
-                        self.current_file.replace(Some(rewritten));
-                    }
-                }
+                self.follow_renamed_path(&source, &target);
                 self.refresh_project_files();
             }
             Err(error) => self.show_error("Could not move path", &error.to_string()),
@@ -2126,6 +2341,14 @@ impl AppController {
     }
 
     fn duplicate_path(&self, path: String) {
+        if self
+            .workspace
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| !view.save_pending_edits())
+        {
+            return;
+        }
         let Some(project) = self.project.borrow().clone() else {
             return;
         };
@@ -2151,13 +2374,22 @@ impl AppController {
             .workspace
             .borrow()
             .as_ref()
-            .is_some_and(|workspace| !workspace.save_before_navigation())
+            .is_some_and(|workspace| !workspace.save_pending_edits())
         {
             return;
         }
         let Some(project) = self.project.borrow().clone() else {
             return;
         };
+        if self
+            .current_file
+            .borrow()
+            .as_deref()
+            .is_some_and(|current| is_path_or_descendant(current, &path))
+            && !self.end_active_presentation()
+        {
+            return;
+        }
         match project.move_to_trash(&path) {
             Ok(()) => {
                 if self
@@ -2166,11 +2398,27 @@ impl AppController {
                     .as_deref()
                     .is_some_and(|current| is_path_or_descendant(current, &path))
                 {
-                    self.current_file.replace(None);
+                    self.clear_removed_document(&project);
                 }
                 self.refresh_project_files();
             }
             Err(error) => self.show_error("Could not move path to trash", &error.to_string()),
+        }
+    }
+
+    fn clear_removed_document(&self, project: &Project) {
+        self.current_file.replace(None);
+        self.disk_baseline.replace(None);
+        self.compiled_main.replace(None);
+        self.compiled_revision.set(None);
+        self.compile_generation
+            .set(self.compile_generation.get().wrapping_add(1));
+        self.pending_compile_source.replace(None);
+        if let Some(workspace) = self.workspace.borrow().as_ref() {
+            workspace.show_empty_project();
+        }
+        if let Ok(main) = project.resolve_main_file(None) {
+            self.select_file(main);
         }
     }
 
@@ -2203,17 +2451,6 @@ impl AppController {
             gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
         {
             self.show_error("Could not open path", &error.to_string());
-        }
-    }
-
-    fn preview_asset(&self, path: String) {
-        let Some(project) = self.project.borrow().as_ref().cloned() else {
-            return;
-        };
-        if let Some(workspace) = self.workspace.borrow().as_ref() {
-            if workspace.save_before_navigation() {
-                workspace.show_binary_file(&project.root().join(path));
-            }
         }
     }
 
@@ -2713,6 +2950,11 @@ impl AppController {
                 return;
             }
         };
+        let title = match self.current_file.borrow().as_deref() {
+            Some(path) => format!("{path} — {} — typsmthng", project.name()),
+            None => format!("{} — typsmthng", project.name()),
+        };
+        self.window.set_title(Some(&title));
         let main = project
             .resolve_main_file(self.current_file.borrow().as_deref())
             .ok();
@@ -2758,14 +3000,14 @@ impl AppController {
         if events.is_empty() {
             return;
         }
-        let current = self.current_file.borrow().clone();
-        let dirty = self
-            .workspace
-            .borrow()
-            .as_ref()
-            .is_some_and(WorkspaceView::is_dirty);
         let mut refresh_tree = false;
         for event in events {
+            let current = self.current_file.borrow().clone();
+            let dirty = self
+                .workspace
+                .borrow()
+                .as_ref()
+                .is_some_and(WorkspaceView::is_dirty);
             if !event.is_directory
                 && current.as_deref() == Some(event.path.as_str())
                 && matches!(
@@ -2776,29 +3018,15 @@ impl AppController {
                 )
             {
                 if let Some(destination) = event.renamed_to.as_ref() {
-                    self.current_file.replace(Some(destination.clone()));
-                    let disk = self.project.borrow().as_ref().and_then(|project| {
-                        project
-                            .read_file(destination)
-                            .ok()
-                            .and_then(|file| match file.content {
-                                FileContent::Text(text) => Some(text),
-                                FileContent::Binary(_) => None,
-                            })
-                    });
-                    self.disk_baseline
-                        .replace(disk.map(|source| (destination.clone(), source)));
-                    if let Some(workspace) = self.workspace.borrow().as_ref() {
-                        workspace.set_current_path(destination);
+                    if !self.end_active_presentation() {
+                        continue;
                     }
-                    if let (Some(store), Some(project)) =
-                        (&self.state_store, self.project.borrow().as_ref())
-                    {
-                        if let Err(error) =
-                            store.persist_last_file(project.root(), Some(destination.clone()))
-                        {
-                            self.show_error("Could not update project history", &error.to_string());
-                        }
+                    // Preserve the baseline across rename so an external edit
+                    // in the same batch cannot silently overwrite a dirty buffer.
+                    if dirty {
+                        self.follow_renamed_path(&event.path, destination);
+                    } else {
+                        self.load_file(destination.clone());
                     }
                     refresh_tree = true;
                 } else if dirty {
@@ -2806,13 +3034,21 @@ impl AppController {
                         workspace.show_conflict(&event.path);
                     }
                 } else if event.kind == ExternalEventKind::Changed {
-                    self.select_file(event.path);
+                    self.load_file(event.path);
                 } else if matches!(
                     event.kind,
                     ExternalEventKind::Removed | ExternalEventKind::Renamed
                 ) {
+                    if !self.end_active_presentation() {
+                        continue;
+                    }
                     self.current_file.replace(None);
                     self.disk_baseline.replace(None);
+                    self.compiled_main.replace(None);
+                    self.compiled_revision.set(None);
+                    self.compile_generation
+                        .set(self.compile_generation.get().wrapping_add(1));
+                    self.pending_compile_source.replace(None);
                     refresh_tree = true;
                     let fallback = self
                         .project
@@ -2822,6 +3058,7 @@ impl AppController {
                     if let Some(main) = fallback {
                         self.select_file(main);
                     } else if let Some(workspace) = self.workspace.borrow().as_ref() {
+                        workspace.clear_document_preview();
                         workspace.show_missing_file(&event.path);
                     }
                 }
@@ -3424,40 +3661,28 @@ impl AppController {
         if paths.is_empty() {
             return;
         }
-        let chooser = gtk::FileDialog::builder()
-            .title(title)
-            .accept_label("Export")
-            .build();
-        chooser.set_initial_name(Some(filename));
-        chooser.save(Some(&self.window), None::<&gio::Cancellable>, {
-            let weak = self.weak();
-            move |result| {
-                if result.is_ok() {
-                    if let (Some(this), Some(destination)) = (
-                        weak.upgrade(),
-                        result.as_ref().ok().and_then(|file| file.path()),
-                    ) {
-                        let mut projects = Vec::new();
-                        let mut failures = Vec::new();
-                        for path in &paths {
-                            match Project::open(path) {
-                                Ok(project) => projects.push(project),
-                                Err(error) => failures.push(format!("{path}: {error}")),
-                            }
-                        }
-                        if !projects.is_empty() {
-                            if let Err(error) = export_projects(&projects, &destination) {
-                                failures.push(error.to_string());
-                            }
-                        }
-                        if !failures.is_empty() {
-                            this.show_error(
-                                "Some projects were not exported",
-                                &failures.join("\n"),
-                            );
-                        }
-                    }
+        self.begin_export();
+        self.save_export(title, filename, move |destination| {
+            let mut projects = Vec::new();
+            let mut failures = Vec::new();
+            for path in &paths {
+                match Project::open(path) {
+                    Ok(project) => projects.push(project),
+                    Err(error) => failures.push(format!("{path}: {error}")),
                 }
+            }
+            if !projects.is_empty() {
+                if let Err(error) = export_projects(&projects, destination) {
+                    failures.push(error.to_string());
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Some projects were not exported.\n{}",
+                    failures.join("\n")
+                ))
             }
         });
     }
@@ -4276,6 +4501,86 @@ mod tests {
     use typsmthng_gtk::backend::Project;
 
     use super::{project_layout_locked, write_template_metadata};
+
+    #[test]
+    #[ignore = "requires an isolated GTK display"]
+    fn native_document_identity_navigation_and_quit() {
+        use adw::prelude::*;
+        adw::init().unwrap();
+        let app: gtk::Application = adw::Application::builder()
+            .application_id("dev.typsmthng.NavigationTest")
+            .build()
+            .upcast();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let directory = tempdir().unwrap();
+        let project = Project::create(directory.path(), "Notes").unwrap();
+        project.create_folder("chapters").unwrap();
+        project.write_text_atomic("main.typ", "= Alpha").unwrap();
+        let controller = super::AppController::build(
+            &app,
+            super::LaunchOptions {
+                startup_path: Some(project.root().join("main.typ")),
+                smoke_test: true,
+                ..Default::default()
+            },
+        );
+        let workspace = controller.workspace.borrow().as_ref().unwrap().clone();
+        let pump_compile = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while controller.compile_in_flight.get() && std::time::Instant::now() < deadline {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(!controller.compile_in_flight.get());
+        };
+        pump_compile();
+        assert_eq!(
+            controller.window.title().as_deref(),
+            Some("main.typ — Notes — typsmthng")
+        );
+        assert!(controller.compiled_revision.get().is_some());
+        workspace.editor.buffer().set_text("= Beta #unknown()");
+        controller.select_file("main.typ".into());
+        assert_eq!(workspace.source_text(), "= Beta #unknown()");
+        assert!(workspace.is_dirty());
+        workspace.request_compile();
+        pump_compile();
+        controller.present_dual();
+        assert_eq!(
+            controller
+                .presentation
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .window_count(),
+            0
+        );
+        workspace.editor.buffer().set_text("= Recovered");
+        controller.move_path(("main.typ".into(), "chapters".into()));
+        assert_eq!(
+            controller.window.title().as_deref(),
+            Some("chapters/main.typ — Notes — typsmthng")
+        );
+        assert_eq!(
+            fs::read_to_string(project.root().join("chapters/main.typ")).unwrap(),
+            "= Recovered"
+        );
+        let empty = directory.path().join("Empty");
+        fs::create_dir(&empty).unwrap();
+        controller.open_project(&empty, None);
+        assert_eq!(workspace.source_text(), "");
+        assert!(!workspace.editor.is_editable());
+        assert!(controller.current_file.borrow().is_none());
+        controller.close_to_home();
+        assert_eq!(controller.window.title().as_deref(), Some("typsmthng"));
+        assert!(!app.lookup_action("present").unwrap().is_enabled());
+        controller.begin_export();
+        app.activate_action("quit", None);
+        assert!(controller.quit_after_export.get());
+        assert!(controller.window.is_visible());
+        controller.finish_export(Ok(None));
+        assert!(!controller.window.is_visible());
+    }
 
     #[test]
     fn background_compile_options_preserve_project_layout_without_gtk() {

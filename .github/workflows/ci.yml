@@ -160,6 +160,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Document navigation, presentation safety and quit
+        run: dbus-run-session -- xvfb-run -a env GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-warnings cargo test --locked --bin typsmthng ui::app::tests::native_document_identity_navigation_and_quit -- --exact --ignored --test-threads=1
+
       - name: Native document export options
         run: dbus-run-session -- xvfb-run -a env GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-warnings cargo test --locked --bin typsmthng ui::app::tests::native_export_dialog_keeps_default_pdf_and_scopes_profiles -- --exact --ignored --test-threads=1
 

@@ -1,0 +1,3 @@
+- See the current file and project in the window title, including after moving a file.
+- Keep unsaved work when selecting the open file, clear old previews when switching projects, and prevent presentation of an outdated deck.
+- Get confirmation when an export is saved. Quit works from dialogs and waits for outstanding exports.
