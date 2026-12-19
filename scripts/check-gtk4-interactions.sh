@@ -93,11 +93,14 @@ sleep 0.2
 xdotool windowactivate --sync "$main" key F5
 sleep 0.5
 presentation=$(xdotool getactivewindow)
-xdotool windowactivate --sync "$presentation" key Right b
+xdotool windowactivate --sync "$presentation" key Right s b
 sleep 0.2
 import -window "$presentation" "$output/blackout.png"
-test "$(convert "$output/blackout.png" -format '%[fx:p{500,335}.r<0.01]' info:)" = 1
-xdotool key b d
+# Blanking a single-window show must cover the notes panel and controls too.
+test "$(convert "$output/blackout.png" -format '%[fx:maxima<0.01]' info:)" = 1
+xdotool key b s d
+sleep 0.2
+before=$(import -window "$presentation" -crop 1x1+500+335 -format '%[pixel:p{0,0}]' info:)
 xdotool mousemove --window "$presentation" 350 280 mousedown 1
 sleep 0.15
 xdotool mousemove --window "$presentation" 500 335
@@ -108,6 +111,9 @@ xdotool mouseup 1
 sleep 0.2
 import -window "$presentation" "$output/annotation.png"
 test "$(convert "$output/annotation.png" -format '%[fx:p{500,335}.r>0.9 && p{500,335}.g<0.5 && p{500,335}.b<0.2]' info:)" = 1
+xdotool key ctrl+z
+sleep 0.2
+test "$(import -window "$presentation" -crop 1x1+500+335 -format '%[pixel:p{0,0}]' info:)" = "$before"
 xdotool key g
 sleep 0.2
 grid=$(xdotool getactivewindow)

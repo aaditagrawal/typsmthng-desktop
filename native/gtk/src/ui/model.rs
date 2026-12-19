@@ -170,6 +170,7 @@ pub struct PresentationState {
     pub tool: PresentationTool,
     pub blackout: Blackout,
     pub strokes: Vec<Vec<AnnotationStroke>>,
+    pub pending: Option<AnnotationStroke>,
     pub started_at: Instant,
     pub elapsed_before_pause: Duration,
     pub timer_running: bool,
@@ -185,6 +186,7 @@ impl PresentationState {
             tool: PresentationTool::Pointer,
             blackout: Blackout::None,
             strokes: vec![Vec::new(); slide_count],
+            pending: None,
             started_at: Instant::now(),
             elapsed_before_pause: Duration::ZERO,
             timer_running: true,
@@ -193,7 +195,26 @@ impl PresentationState {
         }
     }
 
+    pub fn finish_stroke(&mut self) -> bool {
+        let Some(stroke) = self.pending.take() else {
+            return false;
+        };
+        if let Some(strokes) = self.strokes.get_mut(self.slide) {
+            strokes.push(stroke);
+        }
+        true
+    }
+
+    pub fn undo_stroke(&mut self) {
+        if self.pending.take().is_none() {
+            if let Some(strokes) = self.strokes.get_mut(self.slide) {
+                strokes.pop();
+            }
+        }
+    }
+
     pub fn goto(&mut self, slide: usize) {
+        self.finish_stroke();
         self.slide = slide.min(self.slide_count.saturating_sub(1));
         self.blackout = Blackout::None;
         self.laser = None;
@@ -252,6 +273,7 @@ pub enum PresentationCommand {
     TogglePen,
     ToggleHighlighter,
     ToggleEraser,
+    UndoStroke,
     ClearAnnotations,
     ToggleTimer,
     ResetTimer,
@@ -461,6 +483,28 @@ pub fn format_elapsed(duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigating_mid_stroke_keeps_ink_on_the_original_slide() {
+        let mut state = PresentationState::new(2);
+        state.pending = Some(AnnotationStroke {
+            tool: PresentationTool::Pen,
+            color: (1.0, 0.0, 0.0, 1.0),
+            points: vec![NormalizedPoint::new(0.2, 0.7)],
+        });
+        state.next();
+        assert!(!state.finish_stroke());
+        assert_eq!(state.strokes[0].len(), 1);
+        assert!(state.strokes[1].is_empty());
+        state.undo_stroke();
+        state.previous();
+        state.pending = Some(state.strokes[0][0].clone());
+        state.undo_stroke();
+        assert!(!state.finish_stroke());
+        assert_eq!(state.strokes[0].len(), 1);
+        state.undo_stroke();
+        assert!(state.strokes[0].is_empty());
+    }
 
     #[test]
     fn font_settings_render_css_padding_and_interface_names() {

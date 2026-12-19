@@ -6,12 +6,12 @@
 .caption { font-size: 0.9em; }
 .mono { font-family: monospace; }
 .home-mark { font-size: 18px; font-weight: bold; letter-spacing: 1px; }
-.workspace-panel { padding: 16px; border: 1px solid @borders; border-radius: 6px; }
+.workspace-panel { padding: 14px 16px; background: alpha(@window_fg_color, 0.04); border-radius: 12px; }
 .project-grid { background: transparent; }
-.recent-row { background-color: @view_bg_color; border: 1px solid @borders; border-radius: 6px; padding: 4px; }
+.recent-row { background-color: @view_bg_color; border: 1px solid @borders; border-radius: 12px; padding: 6px; }
 .recent-row:hover { background-color: mix(@view_bg_color, @accent_bg_color, 0.08); }
 .recent-row:selected { background-color: @accent_bg_color; color: @accent_fg_color; }
-.new-project { min-height: 48px; font-weight: bold; }
+.new-project { padding: 0 18px; font-weight: bold; }
 .home-footer { border-top: 1px solid @borders; padding-top: 16px; margin-top: 8px; }
 .toolbar { padding: 4px 8px; border-bottom: 1px solid @borders; }
 .sidebar { background-color: @window_bg_color; border-right: 1px solid @borders; }
@@ -19,11 +19,11 @@
 .brand-mark { font-weight: bold; font-size: 20px; padding: 0 4px; }
 .file-tab { padding: 8px 12px; border-bottom: 2px solid @accent_bg_color; }
 .file-tree { background: transparent; }
-.file-tree .file-row { padding: 0; min-height: 0; }
-.file-tree .file-row button { min-height: 20px; min-width: 20px; padding: 2px; margin: 0; }
+.file-tree > row { padding: 0; min-height: 0; }
+.file-tree > row button { min-height: 20px; min-width: 20px; padding: 2px; margin: 0; }
 .file-tree .file-disclosure { min-width: 16px; padding: 2px; }
 .file-tree .file-actions { border: 0; }
-.file-row:selected { background-color: @accent_bg_color; color: @accent_fg_color; }
+.file-tree > row:selected { background-color: @accent_bg_color; color: @accent_fg_color; }
 .file-actions { padding: 4px 8px; border-bottom: 1px solid @borders; }
 .preview-controls { padding: 4px 8px; border-bottom: 1px solid @borders; }
 .document-spine { border-left: 2px solid @accent_bg_color; padding-left: 8px; }
@@ -39,8 +39,19 @@
 .search-palette { padding: 12px; }
 /* The projected canvas stays dark independently of desktop appearance. */
 .stage { background-color: #111111; }
-.notes { padding: 12px; background-color: @window_bg_color; color: @window_fg_color; }
-.presentation-toolbar { background-color: @window_bg_color; color: @window_fg_color; padding: 6px; border-bottom: 1px solid @borders; }
+.notes { padding: 8px; background-color: @window_bg_color; color: @window_fg_color; border-radius: 12px; }
+.notes textview, .notes textview text { border-radius: 8px; }
+.next-slide { background-color: #111; border-radius: 6px; }
+.presentation-toolbar { background-color: @window_bg_color; color: @window_fg_color; padding: 8px 12px; border-bottom: 1px solid @borders; }
+.show-tools { border-bottom: 0; border-top: 1px solid @borders; }
+.show-hud { background-color: @window_bg_color; border-radius: 16px; padding: 4px; box-shadow: 0 4px 20px alpha(black, 0.25); }
+.show-hud .presentation-toolbar { background-color: transparent; border-bottom: 0; padding: 6px 8px; }
+.audience-status { font-weight: bold; color: @warning_color; background-color: alpha(@warning_color, 0.12); padding: 4px 12px; border-radius: 20px; margin-right: 8px; }
+.audience-status.on-air { color: @success_color; background-color: alpha(@success_color, 0.12); }
+.show-timer { font-size: 1.5em; font-weight: bold; font-feature-settings: "tnum"; }
+.slide-position { font-size: 1.1em; font-weight: bold; font-feature-settings: "tnum"; }
+.drawing-tools { background-color: alpha(@window_fg_color, 0.06); border-radius: 10px; padding: 2px; }
+.drawing-tools button:checked { background-color: @accent_bg_color; color: @accent_fg_color; }
 .annotation-active { background-color: @accent_bg_color; color: @accent_fg_color; }
 .blackout { background-color: black; }
 .whiteout { background-color: white; }

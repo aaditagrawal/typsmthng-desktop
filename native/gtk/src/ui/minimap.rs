@@ -141,12 +141,16 @@ impl HeadingMinimap {
         let pending = Rc::new(RefCell::new(None::<glib::SourceId>));
         let reparse = {
             let buffer = buffer.clone();
+            let map = map.clone();
             let headings = headings.clone();
             let layout = layout.clone();
             let pending = pending.clone();
             Rc::new(move || {
                 if let Some(timer) = pending.borrow_mut().take() {
                     timer.remove();
+                }
+                if !map.is_mapped() {
+                    return;
                 }
                 let buffer = buffer.clone();
                 let headings = headings.clone();
@@ -166,6 +170,10 @@ impl HeadingMinimap {
             let reparse = reparse.clone();
             move |_| reparse()
         });
+        map.connect_map({
+            let reparse = reparse.clone();
+            move |_| reparse()
+        });
         // A file switch replaces the whole text; relabel even without edits.
         editor.connect_buffer_notify(move |_| reparse());
         let frame_pending = Rc::new(Cell::new(false));
@@ -173,7 +181,7 @@ impl HeadingMinimap {
             let layout = layout.clone();
             let map = map.clone();
             Rc::new(move || {
-                if frame_pending.replace(true) {
+                if !map.is_mapped() || frame_pending.replace(true) {
                     return;
                 }
                 let layout = layout.clone();
@@ -200,10 +208,6 @@ impl HeadingMinimap {
         };
         follow(editor);
         editor.connect_vadjustment_notify(follow);
-        map.connect_map({
-            let schedule = schedule.clone();
-            move |_| schedule()
-        });
         // GTK 4 has no size-changed signal on ordinary widgets; an inert
         // drawing area stretched over the map reports resizes.
         let sizer = gtk::DrawingArea::new();

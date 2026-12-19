@@ -1001,15 +1001,17 @@ impl Engine {
         self.files.reset();
         self.now.reset();
         self.overlay = Some(source.clone());
-        self.known_files = project
-            .entries(true)?
-            .into_iter()
-            .filter(|entry| entry.kind == super::EntryKind::File)
-            .filter_map(|entry| VirtualPath::new(&entry.path).ok())
-            .map(|path| RootedPath::new(VirtualRoot::Project, path).intern())
-            .collect();
         Ok(match request.query {
             EditorQuery::Complete => {
+                // Only path completion asks IdeWorld for files. A hover shares
+                // the preview worker and must not block the next compilation.
+                self.known_files = project
+                    .entries(true)?
+                    .into_iter()
+                    .filter(|entry| entry.kind == super::EntryKind::File)
+                    .filter_map(|entry| VirtualPath::new(&entry.path).ok())
+                    .map(|path| RootedPath::new(VirtualRoot::Project, path).intern())
+                    .collect();
                 let (from, items) = typst_ide::autocomplete(
                     self,
                     self.last_document.as_ref(),

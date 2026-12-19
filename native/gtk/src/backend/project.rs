@@ -19,6 +19,7 @@ use crate::backend::paths::{
 const MAX_INDEX_ENTRIES: usize = 40_000;
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_SEARCH_BYTES: u64 = 512 * 1024;
+pub(super) const SAVE_PREFIX: &str = ".typsmthng-save-";
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -66,7 +67,7 @@ impl Project {
             .unwrap_or_else(|| "Project".into())
     }
 
-    pub fn entries(&self, include_hidden: bool) -> Result<Vec<ProjectEntry>> {
+    fn walk(&self, include_hidden: bool, target: Option<PathBuf>) -> ignore::Walk {
         let mut builder = WalkBuilder::new(&self.root);
         builder
             .hidden(!include_hidden)
@@ -75,31 +76,58 @@ impl Project {
             .git_exclude(true)
             .follow_links(false)
             // Prune excluded trees before walking their contents, including outside Git repos.
-            .filter_entry(|entry| {
+            .filter_entry(move |entry| {
                 entry.depth() == 0
-                    || !matches!(
-                        entry.file_name().to_str(),
-                        Some(".git" | ".svn" | ".hg" | "node_modules" | "dist" | "build")
-                    )
+                    || (target
+                        .as_ref()
+                        .is_none_or(|path| path.starts_with(entry.path()))
+                        && !matches!(
+                            entry.file_name().to_str(),
+                            Some(".git" | ".svn" | ".hg" | "node_modules" | "dist" | "build")
+                        ))
             });
+        builder.build()
+    }
 
+    pub fn entries(&self, include_hidden: bool) -> Result<Vec<ProjectEntry>> {
+        self.entries_matching(include_hidden, |_| true)
+    }
+
+    pub(super) fn typst_files(&self, include_hidden: bool) -> Result<Vec<ProjectEntry>> {
+        self.entries_matching(include_hidden, |item| {
+            item.file_type().is_some_and(|ty| ty.is_file())
+                && item
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("typ"))
+        })
+    }
+
+    fn entries_matching(
+        &self,
+        include_hidden: bool,
+        matches: impl Fn(&ignore::DirEntry) -> bool,
+    ) -> Result<Vec<ProjectEntry>> {
         let mut entries = Vec::new();
-        for result in builder.build() {
+        // Apply the same project limit before filtering. Source discovery for
+        // fonts and the entry file needs no metadata or sorting for assets.
+        let indexed = self.walk(include_hidden, None).filter(|item| match item {
+            Ok(entry) => {
+                entry.depth() != 0
+                    && entry
+                        .file_type()
+                        .is_some_and(|ty| ty.is_file() || ty.is_dir())
+            }
+            Err(_) => true,
+        });
+        for result in indexed.take(MAX_INDEX_ENTRIES) {
             let item = result.map_err(|error| BackendError::Process(error.to_string()))?;
-            if item.path() == self.root {
+            if !matches(&item) {
                 continue;
             }
             let Some(relative) = relative_path_from_root(&self.root, item.path()) else {
                 continue;
             };
-            if relative.split('/').any(|part| {
-                matches!(
-                    part,
-                    ".git" | ".svn" | ".hg" | "node_modules" | "dist" | "build"
-                )
-            }) {
-                continue;
-            }
             let metadata = item
                 .metadata()
                 .map_err(|error| BackendError::Process(error.to_string()))?;
@@ -111,9 +139,6 @@ impl Project {
                 continue;
             };
             entries.push(entry_from_metadata(relative, kind, &metadata));
-            if entries.len() >= MAX_INDEX_ENTRIES {
-                break;
-            }
         }
         entries.sort_by(compare_entries_preorder);
         Ok(entries)
@@ -212,8 +237,10 @@ impl Project {
             .parent()
             .ok_or_else(|| BackendError::UnsafePath(relative.clone()))?;
         fs::create_dir_all(parent).map_err(|error| BackendError::io(parent, error))?;
-        let mut temporary =
-            NamedTempFile::new_in(parent).map_err(|error| BackendError::io(parent, error))?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(SAVE_PREFIX)
+            .tempfile_in(parent)
+            .map_err(|error| BackendError::io(parent, error))?;
         temporary
             .write_all(content.as_bytes())
             .map_err(|error| BackendError::io(&absolute, error))?;
@@ -398,29 +425,26 @@ impl Project {
     }
 
     pub fn resolve_main_file(&self, current: Option<&str>) -> Result<String> {
-        let files = self.entries(true)?;
         if let Some(current) = current {
             let normalized = normalize_relative_path(current)?;
-            if files
-                .iter()
-                .any(|entry| entry.path == normalized && entry.extension == ".typ")
-            {
-                return Ok(normalized);
+            // Keep the index's ignore and symlink rules without indexing unrelated
+            // subtrees on every live preview.
+            if extension(&normalized) == ".typ" {
+                let target = self.root.join(&normalized);
+                for result in self.walk(true, Some(target.clone())) {
+                    let entry = result.map_err(|error| BackendError::Process(error.to_string()))?;
+                    if entry.path() == target && entry.file_type().is_some_and(|ty| ty.is_file()) {
+                        return Ok(normalized);
+                    }
+                }
             }
         }
-        let mut main_files = files
-            .iter()
-            .filter(|entry| {
-                entry.kind == EntryKind::File && entry.name.eq_ignore_ascii_case("main.typ")
-            })
-            .collect::<Vec<_>>();
-        main_files.sort_by_key(|entry| entry.path.matches('/').count());
-        if let Some(entry) = main_files.first() {
-            return Ok(entry.path.clone());
-        }
+        let files = self.typst_files(true)?;
         files
             .iter()
-            .find(|entry| entry.kind == EntryKind::File && entry.extension == ".typ")
+            .filter(|entry| entry.name.eq_ignore_ascii_case("main.typ"))
+            .min_by_key(|entry| entry.path.matches('/').count())
+            .or_else(|| files.first())
             .map(|entry| entry.path.clone())
             .ok_or_else(|| BackendError::NotFound(self.root.join("main.typ")))
     }
@@ -429,34 +453,29 @@ impl Project {
 fn compare_entries_preorder(left: &ProjectEntry, right: &ProjectEntry) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    let left_parts = left.path.split('/').collect::<Vec<_>>();
-    let right_parts = right.path.split('/').collect::<Vec<_>>();
-    for index in 0..left_parts.len().min(right_parts.len()) {
-        if left_parts[index].eq_ignore_ascii_case(right_parts[index]) {
-            continue;
-        }
-
-        // A path component with descendants is necessarily a directory even
-        // when the complete entry being compared is a file. This keeps every
-        // directory immediately followed by its subtree while still sorting
-        // directories before files among siblings.
-        let left_is_directory = index + 1 < left_parts.len() || left.kind == EntryKind::Directory;
-        let right_is_directory =
-            index + 1 < right_parts.len() || right.kind == EntryKind::Directory;
-        return match (left_is_directory, right_is_directory) {
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            _ => left_parts[index]
-                .to_ascii_lowercase()
-                .cmp(&right_parts[index].to_ascii_lowercase())
-                .then_with(|| left_parts[index].cmp(right_parts[index])),
+    let mut a = left.path.split('/').peekable();
+    let mut b = right.path.split('/').peekable();
+    loop {
+        let (x, y) = match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(x), Some(y)) => (x, y),
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
         };
+        // Compare siblings at the first differing component. Break case ties
+        // here so folders like Art/ and art/ each keep a contiguous subtree.
+        let left_dir = a.peek().is_some() || left.kind == EntryKind::Directory;
+        let right_dir = b.peek().is_some() || right.kind == EntryKind::Directory;
+        return right_dir
+            .cmp(&left_dir)
+            .then_with(|| {
+                x.bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(y.bytes().map(|c| c.to_ascii_lowercase()))
+            })
+            .then_with(|| x.cmp(y));
     }
-
-    left_parts
-        .len()
-        .cmp(&right_parts.len())
-        .then_with(|| left.path.cmp(&right.path))
 }
 
 fn entry_from_metadata(relative: String, kind: EntryKind, metadata: &fs::Metadata) -> ProjectEntry {
@@ -579,6 +598,32 @@ mod tests {
     }
 
     #[test]
+    fn compilation_respects_project_filters_when_following_the_open_file() {
+        let (_temporary, project) = fixture();
+        project.create_text_file("chapters/.draft.TYP", "").unwrap();
+        project
+            .create_text_file("chapters/.ignore", "one.typ\n")
+            .unwrap();
+        project.create_text_file("build/output.typ", "").unwrap();
+        project.create_folder("folder.typ").unwrap();
+        assert_eq!(
+            project
+                .resolve_main_file(Some("./chapters/.draft.TYP"))
+                .unwrap(),
+            "chapters/.draft.TYP"
+        );
+        for path in ["chapters/one.typ", "build/output.typ", "folder.typ"] {
+            assert_eq!(project.resolve_main_file(Some(path)).unwrap(), "main.typ");
+        }
+        project.delete_permanently("main.typ").unwrap();
+        assert!(project.typst_files(false).unwrap().is_empty());
+        assert_eq!(
+            project.resolve_main_file(None).unwrap(),
+            "chapters/.draft.TYP"
+        );
+    }
+
+    #[test]
     fn create_does_not_overwrite_existing_project() {
         let temporary = tempdir().unwrap();
         let root = temporary.path().join("Paper");
@@ -601,6 +646,11 @@ mod tests {
         project
             .create_text_file("appendix/a.typ", "= Appendix")
             .unwrap();
+        if !project.root().join("Appendix").exists() {
+            project
+                .create_text_file("Appendix/z.typ", "= Another appendix")
+                .unwrap();
+        }
         project.create_text_file("z.typ", "= Z").unwrap();
         let paths = project
             .entries(false)
@@ -619,6 +669,9 @@ mod tests {
             .position(|path| path == "chapters/one.typ")
             .unwrap();
         assert_eq!(appendix_child, appendix + 1);
+        if let Some(other) = paths.iter().position(|path| path == "Appendix") {
+            assert_eq!(paths[other + 1], "Appendix/z.typ");
+        }
         assert_eq!(chapter_child, chapters + 1);
         assert!(chapter_child < paths.iter().position(|path| path == "main.typ").unwrap());
         drop(temporary);

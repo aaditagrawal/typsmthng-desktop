@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use gtk::{gdk, gdk_pixbuf, prelude::*, subclass::prelude::*};
+use typsmthng_gtk::backend::rendered_preview::{PageSource, PreparedPage};
 
 struct RenderedPage {
     size: (i32, i32),
@@ -19,12 +20,6 @@ struct Pixels {
     stride: usize,
     format: gdk::MemoryFormat,
     bytes: glib::Bytes,
-}
-
-#[derive(Clone)]
-enum PageSource {
-    Svg(Arc<[u8]>),
-    Typst(typst_layout::Page),
 }
 
 struct RenderJob {
@@ -102,6 +97,7 @@ mod imp {
         pub(super) dimensions: Cell<(i32, i32)>,
         pub(super) aspect: Cell<f64>,
         pub(super) path: OnceCell<PathBuf>,
+        pub(super) fingerprint: OnceCell<[u8; 32]>,
         pub(super) owner: OnceCell<glib::WeakRef<gtk::Picture>>,
         pub(super) owner_handlers: RefCell<Vec<glib::SignalHandlerId>>,
         pub(super) scroll: RefCell<Option<glib::WeakRef<gtk::ScrolledWindow>>>,
@@ -517,15 +513,8 @@ glib::wrapper! {
         @implements gdk::Paintable;
 }
 
-/// Retain source bytes so unchanged pages still resize after compiler caches
-/// disappear. Non-SVG files retain GtkPicture's ordinary image loader.
+/// Imported images keep GTK's ordinary loader for non-SVG or unknown geometry.
 pub fn load(picture: &gtk::Picture, path: &Path) {
-    load_page(picture, path, None);
-}
-
-/// Compiled previews use Typst's glyph rasterizer; SVG/image imports keep the
-/// platform loader. The SVG still supplies identity, geometry, and hyperlinks.
-pub fn load_page(picture: &gtk::Picture, path: &Path, page: Option<typst_layout::Page>) {
     if is_file(picture, path) {
         return;
     }
@@ -539,62 +528,101 @@ pub fn load_page(picture: &gtk::Picture, path: &Path, page: Option<typst_layout:
         picture.set_filename(Some(path));
         return;
     };
-    let original = picture
+    let paintable =
+        PagePaintable::new(PageSource::Svg(Arc::from(svg.unwrap())), dimensions, aspect);
+    paintable
+        .imp()
+        .path
+        .set(path.to_path_buf())
+        .expect("new source path");
+    paintable.attach(picture);
+}
+
+pub fn load_prepared(picture: &gtk::Picture, page: &PreparedPage) {
+    if picture
         .paintable()
-        .map(|paintable| paintable.current_image());
-    let paintable: PagePaintable = glib::Object::new();
-    let imp = paintable.imp();
-    imp.dimensions.set(dimensions);
-    imp.aspect.set(aspect);
-    imp.original.replace(original);
-    let source = page.map_or_else(
-        || PageSource::Svg(Arc::from(svg.unwrap())),
-        PageSource::Typst,
+        .and_downcast::<PagePaintable>()
+        .is_some_and(|loaded| loaded.imp().fingerprint.get() == Some(&page.fingerprint))
+    {
+        return;
+    }
+    let Some((width, height)) = page.dimensions else {
+        picture.set_paintable(gdk::Paintable::NONE);
+        return;
+    };
+    let pixels = |points: f64| (points * super::zoom::PIXELS_PER_POINT).round().max(1.0) as i32;
+    let paintable = PagePaintable::new(
+        page.source.clone(),
+        (pixels(width), pixels(height)),
+        width / height,
     );
-    assert!(imp.source.set(source).is_ok(), "new page paintable");
-    imp.path.set(path.to_path_buf()).expect("new source path");
-    imp.owner.set(picture.downgrade()).expect("new owner");
-    imp.scale.set(f64::from(picture.scale_factor()));
-    let handler = picture.connect_scale_factor_notify({
-        let weak = paintable.downgrade();
-        move |picture| {
-            if let Some(page) = weak.upgrade() {
-                page.imp().scale.set(
-                    picture
-                        .native()
-                        .and_then(|native| native.surface())
-                        .map_or(f64::from(picture.scale_factor()), |surface| surface.scale()),
-                );
-                page.imp().cancel();
-                page.invalidate_contents();
-            }
-        }
-    });
-    imp.owner_handlers.borrow_mut().push(handler);
-    let handler = picture.connect_map({
-        let weak = paintable.downgrade();
-        move |_| {
-            if let Some(page) = weak.upgrade() {
-                page.invalidate_contents();
-            }
-        }
-    });
-    imp.owner_handlers.borrow_mut().push(handler);
-    let handler = picture.connect_unmap({
-        let weak = paintable.downgrade();
-        move |_| {
-            // Partial recompiles synchronously remove and reappend unchanged
-            // page widgets. Preserve their image across that brief unmap.
-            let weak = weak.clone();
-            glib::idle_add_local_once(move || {
+    paintable
+        .imp()
+        .fingerprint
+        .set(page.fingerprint)
+        .expect("new page");
+    paintable.attach(picture);
+}
+
+impl PagePaintable {
+    fn new(source: PageSource, dimensions: (i32, i32), aspect: f64) -> Self {
+        let paintable: Self = glib::Object::new();
+        let imp = paintable.imp();
+        imp.dimensions.set(dimensions);
+        imp.aspect.set(aspect);
+        assert!(imp.source.set(source).is_ok(), "new page paintable");
+        paintable
+    }
+
+    fn attach(&self, picture: &gtk::Picture) {
+        let original = picture
+            .paintable()
+            .map(|paintable| paintable.current_image());
+        let imp = self.imp();
+        imp.original.replace(original);
+        imp.owner.set(picture.downgrade()).expect("new owner");
+        imp.scale.set(f64::from(picture.scale_factor()));
+        let handler = picture.connect_scale_factor_notify({
+            let weak = self.downgrade();
+            move |picture| {
                 if let Some(page) = weak.upgrade() {
-                    page.imp().refresh_visibility();
+                    page.imp().scale.set(
+                        picture
+                            .native()
+                            .and_then(|native| native.surface())
+                            .map_or(f64::from(picture.scale_factor()), |surface| surface.scale()),
+                    );
+                    page.imp().cancel();
+                    page.invalidate_contents();
                 }
-            });
-        }
-    });
-    imp.owner_handlers.borrow_mut().push(handler);
-    picture.set_paintable(Some(&paintable));
+            }
+        });
+        imp.owner_handlers.borrow_mut().push(handler);
+        let handler = picture.connect_map({
+            let weak = self.downgrade();
+            move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.invalidate_contents();
+                }
+            }
+        });
+        imp.owner_handlers.borrow_mut().push(handler);
+        let handler = picture.connect_unmap({
+            let weak = self.downgrade();
+            move |_| {
+                // Partial recompiles synchronously remove and reappend unchanged
+                // page widgets. Preserve their image across that brief unmap.
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(page) = weak.upgrade() {
+                        page.imp().refresh_visibility();
+                    }
+                });
+            }
+        });
+        imp.owner_handlers.borrow_mut().push(handler);
+        picture.set_paintable(Some(self));
+    }
 }
 
 /// Quality changes invalidate in-flight jobs and cached failure states while
@@ -1325,20 +1353,25 @@ mod tests {
         assert!(weak.upgrade().is_none());
 
         // The direct renderer uses the same asynchronous lifecycle. Fonts and
-        // frames survive the compiler snapshot and its temporary SVG cache.
+        // frames survive the compiler snapshot without a temporary SVG cache.
         let preview = compiled("#set page(width: 120pt, height: 80pt, margin: 8pt)\nSmall text $ frac(a,b) + sqrt(2) $");
-        let native_path = dir.path().join("native.svg");
-        std::fs::write(&native_path, &preview.pages[0].svg).unwrap();
+        let deck = typsmthng_gtk::backend::rendered_preview::prepare_preview(
+            preview.pages,
+            Some(&preview.source_map),
+            "whole",
+        );
         let picture = gtk::Picture::new();
         picture.set_size_request(480, 320);
-        load_page(&picture, &native_path, preview.source_map.page(0));
+        load_prepared(&picture, &deck.pages[0]);
         let page = paintable(&picture);
         assert!(matches!(
             page.imp().source.get(),
             Some(PageSource::Typst(_))
         ));
-        drop(preview);
-        std::fs::remove_file(native_path).unwrap();
+        load_prepared(&picture, &deck.pages[0]);
+        assert_eq!(paintable(&picture), page);
+        drop(preview.source_map);
+        drop(deck);
         let window = gtk::Window::new();
         window.set_child(Some(&picture));
         window.present();

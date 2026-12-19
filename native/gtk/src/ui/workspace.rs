@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use typsmthng_gtk::backend::preview::SourceMap;
+use typsmthng_gtk::backend::rendered_preview::PreparedPage;
 use typst::introspection::PagedPosition;
 
 use adw::prelude::*;
@@ -44,6 +45,11 @@ const FALLBACK_PAGE_WIDTH: f64 = DEFAULT_PREVIEW_WIDTH / PIXELS_PER_POINT;
 struct PreviewIdentity {
     pages: Vec<[u8; 32]>,
     source: Option<String>,
+}
+
+enum PreviewPage<'a> {
+    File(&'a Path, Option<(f64, f64)>),
+    Compiled(&'a PreparedPage),
 }
 
 fn preview_identity(pages: &[Option<String>], source: Option<&str>) -> Option<PreviewIdentity> {
@@ -431,11 +437,7 @@ pub struct WorkspaceView {
     pub buffer: sourceview5::Buffer,
     editor_style: gtk::CssProvider,
     sidebar: gtk::Box,
-    file_list: gtk::ListBox,
-    file_paths: Rc<RefCell<Vec<String>>>,
-    file_rows: Rc<RefCell<Vec<FileRow>>>,
-    expanded_directories: Rc<RefCell<HashSet<String>>>,
-    known_directories: Rc<RefCell<HashSet<String>>>,
+    file_tree: Rc<FileTree>,
     preview_pages: gtk::Box,
     preview_scroll: gtk::ScrolledWindow,
     compiled_headings: gtk::MenuButton,
@@ -654,13 +656,10 @@ impl WorkspaceView {
         file_more.set_popover(Some(&file_options));
         sidebar_header.append(&file_more);
         sidebar.append(&sidebar_header);
-        let file_list = gtk::ListBox::new();
-        file_list.add_css_class("file-tree");
-        file_list.set_selection_mode(gtk::SelectionMode::Single);
-        file_list.set_activate_on_single_click(true);
+        let file_tree = FileTree::new(callbacks.clone());
         let file_scroll = gtk::ScrolledWindow::new();
         file_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        file_scroll.set_child(Some(&file_list));
+        file_scroll.set_child(Some(&file_tree.list));
         file_scroll.set_vexpand(true);
         sidebar.append(&file_scroll);
         main_paned.set_start_child(Some(&sidebar));
@@ -692,15 +691,9 @@ impl WorkspaceView {
                 } else if restore_sidebar.replace(false) {
                     sidebar.set_visible(true);
                 }
-                work_paned.set_position(
-                    (width
-                        - if sidebar.is_visible() {
-                            DEFAULT_SIDEBAR_WIDTH
-                        } else {
-                            0
-                        })
-                        / 2,
-                );
+                // Paned scales its divider proportionally on the next allocation.
+                // Use its current width, before the sidebar changes that allocation.
+                work_paned.set_position(work_paned.width() / 2);
             }
         });
 
@@ -774,7 +767,10 @@ impl WorkspaceView {
         let editor_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         editor_row.add_css_class("editor-row");
         editor_row.append(&editor_overlay);
-        editor_row.append(minimap.widget());
+        // The map's own visibility tracks the user's preference independently.
+        let map_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        map_slot.append(minimap.widget());
+        editor_row.append(&map_slot);
         work_paned.set_start_child(Some(&editor_row));
 
         let preview_overlay = gtk::Overlay::new();
@@ -839,7 +835,10 @@ impl WorkspaceView {
         preview_controls.append(&prev_page);
         preview_controls.append(&next_page);
         let preview_panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        preview_panel.append(&preview_controls);
+        let controls_scroll = gtk::ScrolledWindow::new();
+        controls_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+        controls_scroll.set_child(Some(&preview_controls));
+        preview_panel.append(&controls_scroll);
         preview_panel.append(&preview_overlay);
         let preview_badge = ZoomBadge::new();
         preview_overlay.add_overlay(preview_badge.widget());
@@ -1179,11 +1178,21 @@ impl WorkspaceView {
         let layout_pending = Rc::new(Cell::new(false));
         let refresh_layout: Rc<dyn Fn()> = {
             let root = root.downgrade();
+            let editor_row = editor_row.downgrade();
+            let preview_panel = preview_panel.downgrade();
             let resize = resize_preview.clone();
             let zoom = zoom.clone();
             Rc::new(move || {
                 if let Some(root) = root.upgrade() {
                     adapt_layout(root.width());
+                    if let Some(row) = editor_row.upgrade() {
+                        map_slot.set_visible(row.width() >= 500);
+                    }
+                    if let Some(panel) = preview_panel.upgrade() {
+                        let compact = panel.width() < 460;
+                        preview_heading.set_visible(!compact);
+                        preview_controls.set_spacing(if compact { 0 } else { 4 });
+                    }
                     if matches!(zoom.get(), PreviewZoom::FitWidth | PreviewZoom::FitText) {
                         resize();
                     }
@@ -1234,7 +1243,10 @@ impl WorkspaceView {
             let schedule = schedule_layout.clone();
             paned.connect_position_notify(move |_| schedule());
         }
-        sidebar.connect_visible_notify(move |_| schedule_layout());
+        for pane in [&sidebar, &editor_row, &preview_panel] {
+            let schedule = schedule_layout.clone();
+            pane.connect_visible_notify(move |_| schedule());
+        }
         prev_page.connect_clicked({
             let scroll = preview_scroll.clone();
             let pictures = preview_pictures.clone();
@@ -1325,10 +1337,6 @@ impl WorkspaceView {
         let centered_scroll = super::controls::CenteredScrolling::new(&editor, &settings);
         let dirty = Rc::new(Cell::new(false));
         let suppress_changes = Rc::new(Cell::new(false));
-        let file_paths = Rc::new(RefCell::new(Vec::<String>::new()));
-        let file_rows = Rc::new(RefCell::new(Vec::<FileRow>::new()));
-        let expanded_directories = Rc::new(RefCell::new(HashSet::<String>::new()));
-        let known_directories = Rc::new(RefCell::new(HashSet::<String>::new()));
 
         let settings_dialog =
             build_settings_dialog(window, settings.clone(), callbacks.settings_changed.clone());
@@ -1568,27 +1576,7 @@ impl WorkspaceView {
                     .unwrap_or(false)
             }
         });
-        file_list.add_controller(internal_drop);
-        {
-            let callback = callbacks.select_file.clone();
-            let files = file_rows.clone();
-            let expanded = expanded_directories.clone();
-            file_list.connect_row_activated(move |list, row| {
-                let file = files.borrow().get(row.index() as usize).cloned();
-                if let Some(file) = file {
-                    if file.is_directory {
-                        let mut expanded = expanded.borrow_mut();
-                        if !expanded.remove(&file.path) {
-                            expanded.insert(file.path.clone());
-                        }
-                        refresh_file_visibility(list, &files.borrow(), &expanded);
-                    } else {
-                        callback(file.path.clone());
-                    }
-                }
-            });
-        }
-        install_file_tree_keys(&file_list, &file_rows, &expanded_directories);
+        file_tree.list.add_controller(internal_drop);
         {
             let lens = magnifier.lens.downgrade();
             let dirty = dirty.clone();
@@ -1679,11 +1667,7 @@ impl WorkspaceView {
             buffer,
             editor_style,
             sidebar,
-            file_list,
-            file_paths,
-            file_rows,
-            expanded_directories,
-            known_directories,
+            file_tree,
             preview_pages,
             preview_scroll,
             compiled_headings,
@@ -1791,203 +1775,251 @@ impl WorkspaceView {
         self.editor_tools.set_project_root(root);
     }
 
+    pub fn set_preview_entry(&self, path: Option<&str>) {
+        // A file switch changes the entry marker, not the project index.
+        let tree = &self.file_tree;
+        let mut changed = Vec::new();
+        for file in tree.files.borrow_mut().iter_mut() {
+            let is_main = path == Some(file.path.as_str());
+            if file.is_main != is_main {
+                file.is_main = is_main;
+                changed.push(file.clone());
+            }
+        }
+        for file in changed {
+            if let Some(position) = tree.position(&file.path) {
+                tree.visible
+                    .splice(position, 1, &[glib::BoxedAnyObject::new(file)]);
+            }
+        }
+    }
+
     pub fn set_project(&self, name: &str, files: &[FileRow]) {
         self.project_label.set_text(name);
-        if self.file_rows.borrow().as_slice() == files {
+        let tree = &self.file_tree;
+        if tree.files.borrow().as_slice() == files {
             return;
         }
-        let selected_path = self
-            .file_list
-            .selected_row()
-            .and_then(|row| self.file_paths.borrow().get(row.index() as usize).cloned());
-        while let Some(child) = self.file_list.first_child() {
-            self.file_list.remove(&child);
-        }
-        self.file_paths.borrow_mut().clear();
-        self.file_rows.replace(files.to_vec());
+        let selected = tree.selected().map(|file| file.path);
+        tree.files.replace(files.to_vec());
         let directories = files
             .iter()
             .filter(|file| file.is_directory)
-            .map(|file| file.path.clone())
+            .map(|file| file.path.as_str())
             .collect::<HashSet<_>>();
-        self.expanded_directories
+        tree.collapsed
             .borrow_mut()
-            .retain(|path| directories.contains(path));
-        {
-            let mut known = self.known_directories.borrow_mut();
-            known.retain(|path| directories.contains(path));
-            for directory in &directories {
-                if known.insert(directory.clone()) {
-                    self.expanded_directories
-                        .borrow_mut()
-                        .insert(directory.clone());
-                }
-            }
-        }
-        for file in files {
-            self.file_paths.borrow_mut().push(file.path.clone());
-            let row = gtk::ListBoxRow::new();
-            row.add_css_class("file-row");
-            row.set_activatable(true);
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            line.set_margin_top(2);
-            line.set_margin_bottom(2);
-            line.set_margin_start(4 + (file.depth as i32 * 12));
-            line.set_margin_end(4);
-            if file.is_directory {
-                let disclosure = gtk::Button::with_label(
-                    if self.expanded_directories.borrow().contains(&file.path) {
-                        "▾"
-                    } else {
-                        "▸"
-                    },
-                );
-                disclosure.add_css_class("flat");
-                disclosure.add_css_class("file-disclosure");
-                disclosure.set_tooltip_text(Some("Expand or collapse folder"));
-                disclosure.connect_clicked({
-                    let path = file.path.clone();
-                    let expanded = self.expanded_directories.clone();
-                    let rows = self.file_rows.clone();
-                    let list = self.file_list.clone();
-                    move |_| {
-                        let mut expanded = expanded.borrow_mut();
-                        if !expanded.remove(&path) {
-                            expanded.insert(path.clone());
-                        }
-                        refresh_file_visibility(&list, &rows.borrow(), &expanded);
-                    }
-                });
-                line.append(&disclosure);
-            } else {
-                let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                spacer.set_size_request(20, -1);
-                line.append(&spacer);
-            }
-            let icon_name = if file.is_directory {
-                "folder-symbolic"
-            } else if file.name.to_ascii_lowercase().ends_with(".pdf") {
-                "x-office-document-symbolic"
-            } else if file.is_binary {
-                "image-x-generic-symbolic"
-            } else {
-                "text-x-generic-symbolic"
-            };
-            line.append(&gtk::Image::from_icon_name(icon_name));
-            let name = gtk::Label::new(Some(&file.name));
-            name.set_halign(gtk::Align::Fill);
-            name.set_xalign(0.0);
-            name.set_single_line_mode(true);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            name.set_hexpand(true);
-            name.set_tooltip_text(Some(&file.path));
-            if file.is_main {
-                name.add_css_class("document-spine");
-                name.set_tooltip_text(Some(&format!("{}\nPreview entry file", file.path)));
-            }
-            line.append(&name);
-            let more = gtk::MenuButton::new();
-            more.set_icon_name("view-more-symbolic");
-            more.add_css_class("flat");
-            more.add_css_class("file-actions");
-            more.set_tooltip_text(Some(&format!("Actions for {}", file.name)));
-            more.set_create_popup_func({
-                let callbacks = self.callbacks.clone();
-                let file = file.clone();
-                move |button| {
-                    let popover = gtk::Popover::new();
-                    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                    menu.set_margin_top(4);
-                    menu.set_margin_bottom(4);
-                    menu.set_margin_start(4);
-                    menu.set_margin_end(4);
-                    let mut actions = vec![
-                        ("Rename…", callbacks.rename_path.clone()),
-                        ("Reveal in file manager", callbacks.reveal_path.clone()),
-                        ("Open with default app", callbacks.open_external.clone()),
-                        ("Move to trash", callbacks.trash_path.clone()),
-                    ];
-                    if !file.is_directory {
-                        actions.insert(1, ("Duplicate", callbacks.duplicate_path.clone()));
-                        if file.name.to_ascii_lowercase().ends_with(".svg") {
-                            actions.insert(2, ("Preview image", callbacks.preview_asset.clone()));
-                        }
-                    }
-                    for (label, callback) in actions {
-                        let button = gtk::Button::with_label(label);
-                        if label == "Move to trash" {
-                            button.add_css_class("destructive-action");
-                        }
-                        let path = file.path.clone();
-                        button.connect_clicked(move |_| callback(path.clone()));
-                        menu.append(&button);
-                    }
-                    popover.set_child(Some(&menu));
-                    button.set_popover(Some(&popover));
-                }
-            });
-            line.append(&more);
-            let drag = gtk::DragSource::new();
-            drag.set_actions(gtk::gdk::DragAction::MOVE);
-            drag.connect_prepare({
-                let path = file.path.clone();
-                move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&path.to_value()))
-            });
-            line.add_controller(drag);
-            if file.is_directory {
-                let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
-                drop.connect_drop({
-                    let target = file.path.clone();
-                    let callback = self.callbacks.move_path.clone();
-                    move |_, value, _, _| {
-                        value
-                            .get::<String>()
-                            .map(|source| {
-                                callback((source, target.clone()));
-                                true
-                            })
-                            .unwrap_or(false)
-                    }
-                });
-                line.add_controller(drop);
-                let external_drop = gtk::DropTarget::new(
-                    gtk::gdk::FileList::static_type(),
-                    gtk::gdk::DragAction::COPY,
-                );
-                external_drop.connect_drop({
-                    let target = file.path.clone();
-                    let callback = self.callbacks.drop_files.clone();
-                    move |_, value, _, _| {
-                        let Ok(files) = value.get::<gtk::gdk::FileList>() else {
-                            return false;
-                        };
-                        let paths = files
-                            .files()
-                            .into_iter()
-                            .filter_map(|file| file.path())
-                            .collect::<Vec<_>>();
-                        if paths.is_empty() {
-                            false
-                        } else {
-                            callback((paths, target.clone()));
-                            true
-                        }
-                    }
-                });
-                line.add_controller(external_drop);
-            }
-            row.set_child(Some(&line));
-            self.file_list.append(&row);
-        }
-        refresh_file_visibility(&self.file_list, files, &self.expanded_directories.borrow());
-        let active_path = self.file_label.text();
-        let selected_path = selected_path
+            .retain(|path| directories.contains(path.as_str()));
+        tree.replace_visible(files, 0, tree.visible.n_items());
+        let active = self.file_label.text();
+        let path = selected
             .as_deref()
             .filter(|path| files.iter().any(|file| file.path == *path))
-            .unwrap_or(active_path.as_str());
-        self.select_file_row(selected_path);
+            .unwrap_or(&active);
+        tree.reveal(path);
+    }
+}
+
+struct FileTree {
+    list: gtk::ListView,
+    selection: gtk::SingleSelection,
+    visible: gio::ListStore,
+    files: RefCell<Vec<FileRow>>,
+    collapsed: RefCell<HashSet<String>>,
+    callbacks: WorkspaceCallbacks,
+}
+
+impl FileTree {
+    fn new(callbacks: WorkspaceCallbacks) -> Rc<Self> {
+        let visible = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = gtk::SingleSelection::new(Some(visible.clone()));
+        selection.set_autoselect(false);
+        let factory = gtk::SignalListItemFactory::new();
+        let list = gtk::ListView::new(Some(selection.clone()), Some(factory.clone()));
+        list.add_css_class("file-tree");
+        list.set_single_click_activate(true);
+        let tree = Rc::new(Self {
+            list,
+            selection,
+            visible,
+            callbacks,
+            files: RefCell::default(),
+            collapsed: RefCell::default(),
+        });
+        factory.connect_bind({
+            let weak = Rc::downgrade(&tree);
+            move |_, item| {
+                let Some(tree) = weak.upgrade() else { return };
+                let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+                let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+                item.set_child(Some(&tree.line(&object.borrow::<FileRow>())));
+            }
+        });
+        tree.list.connect_activate({
+            let weak = Rc::downgrade(&tree);
+            move |_, position| {
+                let Some(tree) = weak.upgrade() else { return };
+                if let Some(file) = tree.at(position) {
+                    if file.is_directory {
+                        tree.toggle(&file.path);
+                    } else {
+                        (tree.callbacks.select_file)(file.path);
+                    }
+                }
+            }
+        });
+        tree.install_keys();
+        tree
     }
 
+    fn line(self: &Rc<Self>, file: &FileRow) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        line.set_margin_top(2);
+        line.set_margin_bottom(2);
+        line.set_margin_start(4 + (file.depth as i32 * 12));
+        line.set_margin_end(4);
+        if file.is_directory {
+            let disclosure =
+                gtk::Button::with_label(if self.collapsed.borrow().contains(&file.path) {
+                    "▸"
+                } else {
+                    "▾"
+                });
+            disclosure.add_css_class("flat");
+            disclosure.add_css_class("file-disclosure");
+            disclosure.set_tooltip_text(Some("Expand or collapse folder"));
+            disclosure.connect_clicked({
+                let path = file.path.clone();
+                let weak = Rc::downgrade(self);
+                move |_| {
+                    if let Some(tree) = weak.upgrade() {
+                        tree.toggle(&path);
+                    }
+                }
+            });
+            line.append(&disclosure);
+        } else {
+            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            spacer.set_size_request(20, -1);
+            line.append(&spacer);
+        }
+        let icon_name = if file.is_directory {
+            "folder-symbolic"
+        } else if file.name.to_ascii_lowercase().ends_with(".pdf") {
+            "x-office-document-symbolic"
+        } else if file.is_binary {
+            "image-x-generic-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        };
+        line.append(&gtk::Image::from_icon_name(icon_name));
+        let name = gtk::Label::new(Some(&file.name));
+        name.set_halign(gtk::Align::Fill);
+        name.set_xalign(0.0);
+        name.set_single_line_mode(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        name.set_hexpand(true);
+        name.set_tooltip_text(Some(&file.path));
+        if file.is_main {
+            name.add_css_class("document-spine");
+            name.set_tooltip_text(Some(&format!("{}\nPreview entry file", file.path)));
+        }
+        line.append(&name);
+        let more = gtk::MenuButton::new();
+        more.set_icon_name("view-more-symbolic");
+        more.add_css_class("flat");
+        more.add_css_class("file-actions");
+        more.set_tooltip_text(Some(&format!("Actions for {}", file.name)));
+        more.set_create_popup_func({
+            let callbacks = self.callbacks.clone();
+            let file = file.clone();
+            move |button| {
+                let popover = gtk::Popover::new();
+                let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                menu.set_margin_top(4);
+                menu.set_margin_bottom(4);
+                menu.set_margin_start(4);
+                menu.set_margin_end(4);
+                let mut actions = vec![
+                    ("Rename…", callbacks.rename_path.clone()),
+                    ("Reveal in file manager", callbacks.reveal_path.clone()),
+                    ("Open with default app", callbacks.open_external.clone()),
+                    ("Move to trash", callbacks.trash_path.clone()),
+                ];
+                if !file.is_directory {
+                    actions.insert(1, ("Duplicate", callbacks.duplicate_path.clone()));
+                    if file.name.to_ascii_lowercase().ends_with(".svg") {
+                        actions.insert(2, ("Preview image", callbacks.preview_asset.clone()));
+                    }
+                }
+                for (label, callback) in actions {
+                    let button = gtk::Button::with_label(label);
+                    if label == "Move to trash" {
+                        button.add_css_class("destructive-action");
+                    }
+                    let path = file.path.clone();
+                    button.connect_clicked(move |_| callback(path.clone()));
+                    menu.append(&button);
+                }
+                popover.set_child(Some(&menu));
+                button.set_popover(Some(&popover));
+            }
+        });
+        line.append(&more);
+        let drag = gtk::DragSource::new();
+        drag.set_actions(gtk::gdk::DragAction::MOVE);
+        drag.connect_prepare({
+            let path = file.path.clone();
+            move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&path.to_value()))
+        });
+        line.add_controller(drag);
+        if file.is_directory {
+            let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
+            drop.connect_drop({
+                let target = file.path.clone();
+                let callback = self.callbacks.move_path.clone();
+                move |_, value, _, _| {
+                    value
+                        .get::<String>()
+                        .map(|source| {
+                            callback((source, target.clone()));
+                            true
+                        })
+                        .unwrap_or(false)
+                }
+            });
+            line.add_controller(drop);
+            let external_drop = gtk::DropTarget::new(
+                gtk::gdk::FileList::static_type(),
+                gtk::gdk::DragAction::COPY,
+            );
+            external_drop.connect_drop({
+                let target = file.path.clone();
+                let callback = self.callbacks.drop_files.clone();
+                move |_, value, _, _| {
+                    let Ok(files) = value.get::<gtk::gdk::FileList>() else {
+                        return false;
+                    };
+                    let paths = files
+                        .files()
+                        .into_iter()
+                        .filter_map(|file| file.path())
+                        .collect::<Vec<_>>();
+                    if paths.is_empty() {
+                        false
+                    } else {
+                        callback((paths, target.clone()));
+                        true
+                    }
+                }
+            });
+            line.add_controller(external_drop);
+        }
+        line
+    }
+}
+
+impl WorkspaceView {
     pub fn clear_document_preview(&self) {
         self.set_source_map(None);
         self.set_preview_files(&[]);
@@ -2019,7 +2051,7 @@ impl WorkspaceView {
         self.suppress_changes.set(false);
         self.dirty.set(false);
         self.file_label.set_text(path);
-        self.select_file_row(path);
+        self.file_tree.reveal(path);
         self.save_label.set_text("Saved");
         self.editor.set_editable(true);
         self.editor.grab_focus();
@@ -2060,23 +2092,7 @@ impl WorkspaceView {
     pub fn set_current_path(&self, path: &str) {
         self.editor_tools.set_file(path);
         self.file_label.set_text(path);
-        self.select_file_row(path);
-    }
-
-    fn select_file_row(&self, path: &str) {
-        let Some(index) = self
-            .file_paths
-            .borrow()
-            .iter()
-            .position(|file| file == path)
-        else {
-            return;
-        };
-        let mut expanded = self.expanded_directories.borrow_mut();
-        expanded.extend(ancestor_directories(path).map(str::to_string));
-        refresh_file_visibility(&self.file_list, &self.file_rows.borrow(), &expanded);
-        self.file_list
-            .select_row(self.file_list.row_at_index(index as i32).as_ref());
+        self.file_tree.reveal(path);
     }
 
     pub fn source_text(&self) -> String {
@@ -2304,22 +2320,30 @@ impl WorkspaceView {
     }
 
     pub fn set_preview_files(&self, pages: &[PathBuf]) {
-        self.set_preview_content(pages, None);
-    }
-
-    pub fn set_compiled_preview(&self, pages: &[PathBuf], source_path: &str) {
-        self.set_preview_content(pages, Some(source_path));
-    }
-
-    fn set_preview_content(&self, pages: &[PathBuf], source: Option<&str>) {
-        self.magnifier.hide();
         let contents = pages
             .iter()
             .map(|page| std::fs::read_to_string(page).ok())
             .collect::<Vec<_>>();
-        let identity = preview_identity(&contents, source);
-        // Compiler temp paths change on every run. Compare content and source
-        // mapping instead so an unchanged render preserves widgets and scrolling.
+        let files = pages
+            .iter()
+            .zip(&contents)
+            .map(|(path, svg)| PreviewPage::File(path, svg.as_deref().and_then(svg_page_size)))
+            .collect::<Vec<_>>();
+        self.set_preview_content(&files, preview_identity(&contents, None));
+    }
+
+    pub fn set_compiled_preview(&self, pages: &[PreparedPage], source_path: &str) {
+        let identity = PreviewIdentity {
+            pages: pages.iter().map(|page| page.fingerprint).collect(),
+            source: Some(source_path.to_owned()),
+        };
+        let compiled = pages.iter().map(PreviewPage::Compiled).collect::<Vec<_>>();
+        self.set_preview_content(&compiled, Some(identity));
+    }
+
+    fn set_preview_content(&self, pages: &[PreviewPage<'_>], identity: Option<PreviewIdentity>) {
+        self.magnifier.hide();
+        let compiled = identity.as_ref().is_some_and(|id| id.source.is_some());
         if identity.is_some() && *self.preview_identity.borrow() == identity {
             return;
         }
@@ -2331,7 +2355,7 @@ impl WorkspaceView {
         }
         let previous_pictures = std::mem::take(&mut *self.preview_pictures.borrow_mut());
         self.preview_placeholder.set_visible(pages.is_empty());
-        if source.is_none() {
+        if !compiled {
             self.page_label
                 .set_text(&format!("{} image pages", pages.len()));
         }
@@ -2343,14 +2367,17 @@ impl WorkspaceView {
                     continue;
                 }
             }
-            let svg = &contents[index];
-            let (page_width, aspect_ratio) = svg.as_deref().and_then(svg_page_size).map_or(
+            let size = match page {
+                PreviewPage::Compiled(page) => page.dimensions,
+                PreviewPage::File(_, size) => *size,
+            };
+            let (page_width, aspect_ratio) = size.map_or(
                 (FALLBACK_PAGE_WIDTH, DEFAULT_PREVIEW_ASPECT),
                 |(width, height)| (width, width / height),
             );
             let sheet = gtk::Box::new(gtk::Orientation::Vertical, 8);
             sheet.add_css_class("page-sheet");
-            if source.is_some() {
+            if compiled {
                 let page_number = gtk::Label::new(Some(&format!("Page {}", index + 1)));
                 page_number.add_css_class("muted");
                 page_number.set_halign(gtk::Align::Start);
@@ -2358,7 +2385,7 @@ impl WorkspaceView {
                 sheet.append(&page_number);
             }
             let picture = gtk::Picture::new();
-            if source.is_some() && !reusable.is_empty() {
+            if compiled && !reusable.is_empty() {
                 if let Some(previous) = previous_pictures
                     .get(index)
                     .and_then(|previous| previous.widget.paintable())
@@ -2366,16 +2393,10 @@ impl WorkspaceView {
                     picture.set_paintable(Some(&previous.current_image()));
                 }
             }
-            let compiled_page = source.and_then(|_| {
-                let compiled = self.source_map.borrow().as_ref()?.page(index)?;
-                // Cropped presentation-note SVGs retain the original page's
-                // coordinate system, including gradient backgrounds. Keep the
-                // SVG renderer for them rather than resizing the Typst frame.
-                ((compiled.frame.width().to_pt() - page_width).abs() < 0.01
-                    && (compiled.frame.height().to_pt() - page_width / aspect_ratio).abs() < 0.01)
-                    .then_some(compiled)
-            });
-            super::page_paintable::load_page(&picture, page, compiled_page);
+            match page {
+                PreviewPage::Compiled(page) => super::page_paintable::load_prepared(&picture, page),
+                PreviewPage::File(path, _) => super::page_paintable::load(&picture, path),
+            }
             super::page_paintable::set_quality(&picture, &self.settings.borrow().preview_quality);
             if picture.paintable().is_none() {
                 self.preview_identity.replace(None);
@@ -2383,7 +2404,7 @@ impl WorkspaceView {
             picture.set_can_shrink(true);
             picture.set_content_fit(gtk::ContentFit::Contain);
             self.magnifier.attach(&picture, aspect_ratio);
-            if source.is_some() {
+            if compiled {
                 let edit = gtk::GestureClick::new();
                 edit.set_button(1);
                 edit.connect_released({
@@ -3081,110 +3102,127 @@ fn install_pair_completion(
     editor.add_controller(keys);
 }
 
-fn install_file_tree_keys(
-    list: &gtk::ListBox,
-    files: &Rc<RefCell<Vec<FileRow>>>,
-    expanded: &Rc<RefCell<HashSet<String>>>,
-) {
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    keys.connect_key_pressed({
-        let list = list.downgrade();
-        let files = files.clone();
-        let expanded = expanded.clone();
-        move |_, key, _, modifiers| {
-            if !modifiers.is_empty() {
-                return glib::Propagation::Proceed;
-            }
-            let Some(list) = list.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            let Some(selected) = list.selected_row() else {
-                return glib::Propagation::Proceed;
-            };
-            let files = files.borrow();
-            let Some(file) = files.get(selected.index() as usize) else {
-                return glib::Propagation::Proceed;
-            };
-            let mut expanded = expanded.borrow_mut();
-            match key {
-                gtk::gdk::Key::Right if file.is_directory => {
-                    if !expanded.insert(file.path.clone()) {
-                        if let Some(child) = list.row_at_index(selected.index() + 1).filter(|row| {
-                            files.get(row.index() as usize).is_some_and(|child| {
-                                child.path.starts_with(&format!("{}/", file.path))
-                            })
-                        }) {
-                            list.select_row(Some(&child));
-                            child.grab_focus();
-                        }
-                    }
-                }
-                gtk::gdk::Key::Left => {
-                    if !file.is_directory || !expanded.remove(&file.path) {
-                        if let Some((parent, _)) = file.path.rsplit_once('/') {
-                            if let Some(index) = files.iter().position(|file| file.path == parent) {
-                                if let Some(row) = list.row_at_index(index as i32) {
-                                    list.select_row(Some(&row));
-                                    row.grab_focus();
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => return glib::Propagation::Proceed,
-            }
-            refresh_file_visibility(&list, &files, &expanded);
-            glib::Propagation::Stop
-        }
-    });
-    list.add_controller(keys);
-}
+impl FileTree {
+    fn at(&self, position: u32) -> Option<FileRow> {
+        let item = self
+            .visible
+            .item(position)?
+            .downcast::<glib::BoxedAnyObject>()
+            .unwrap();
+        let file = item.borrow::<FileRow>();
+        Some(file.clone())
+    }
 
-fn refresh_file_visibility(list: &gtk::ListBox, files: &[FileRow], expanded: &HashSet<String>) {
-    let selected_path = list.selected_row().and_then(|row| {
-        files
-            .get(row.index() as usize)
-            .map(|file| file.path.clone())
-    });
-    for (index, file) in files.iter().enumerate() {
-        let visible = ancestor_directories(&file.path).all(|parent| expanded.contains(parent));
-        if let Some(row) = list.row_at_index(index as i32) {
-            row.set_visible(visible);
-            if file.is_directory {
-                if let Some(disclosure) = row
-                    .child()
-                    .and_then(|line| line.first_child())
-                    .and_then(|child| child.downcast::<gtk::Button>().ok())
-                {
-                    disclosure.set_label(if expanded.contains(&file.path) {
-                        "▾"
-                    } else {
-                        "▸"
-                    });
-                }
+    fn selected(&self) -> Option<FileRow> {
+        self.at(self.selection.selected())
+    }
+
+    fn visible_rows<'a>(&'a self, files: &'a [FileRow]) -> impl Iterator<Item = &'a FileRow> {
+        let collapsed = self.collapsed.borrow();
+        files.iter().filter(move |file| {
+            collapsed.is_empty()
+                || !ancestor_directories(&file.path).any(|dir| collapsed.contains(dir))
+        })
+    }
+
+    fn replace_visible(&self, files: &[FileRow], start: u32, removed: u32) {
+        let rows = self
+            .visible_rows(files)
+            .cloned()
+            .map(glib::BoxedAnyObject::new)
+            .collect::<Vec<_>>();
+        self.visible.splice(start, removed, &rows);
+    }
+
+    fn position(&self, path: &str) -> Option<u32> {
+        self.visible_rows(&self.files.borrow())
+            .position(|file| file.path == path)
+            .map(|i| i as u32)
+    }
+
+    fn reveal(&self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        for parent in ancestor_directories(path) {
+            if self.collapsed.borrow().contains(parent) {
+                self.toggle(parent);
             }
+        }
+        if let Some(position) = self.position(path) {
+            self.selection.set_selected(position);
+            self.list
+                .scroll_to(position, gtk::ListScrollFlags::NONE, None);
         }
     }
-    if let Some(path) = selected_path {
-        let selected_is_visible = files
+
+    fn focus(&self, position: u32) {
+        self.selection.set_selected(position);
+        self.list.grab_focus();
+        self.list
+            .scroll_to(position, gtk::ListScrollFlags::FOCUS, None);
+    }
+
+    fn toggle(&self, path: &str) {
+        // The index is in preorder. Splice only this folder and its descendants
+        // so other rows keep their widgets, focus and scroll position.
+        let Some(position) = self.position(path) else {
+            return;
+        };
+        let files = self.files.borrow();
+        let start = files.iter().position(|file| file.path == path).unwrap();
+        let end = files[start + 1..]
             .iter()
-            .position(|file| file.path == path)
-            .and_then(|index| list.row_at_index(index as i32))
-            .is_some_and(|row| row.is_visible());
-        if !selected_is_visible {
-            let parent = path.rmatch_indices('/').find_map(|(end, _)| {
-                files
-                    .iter()
-                    .position(|file| file.path == path[..end])
-                    .and_then(|index| list.row_at_index(index as i32))
-                    .filter(|row| row.is_visible())
-            });
-            if let Some(parent) = parent {
-                list.select_row(Some(&parent));
-                parent.grab_focus();
-            }
+            .position(|file| file.depth <= files[start].depth)
+            .map_or(files.len(), |offset| start + 1 + offset);
+        let subtree = &files[start..end];
+        let removed = self.visible_rows(subtree).count() as u32;
+        let selected = self.selection.selected();
+        if !self.collapsed.borrow_mut().remove(path) {
+            self.collapsed.borrow_mut().insert(path.to_owned());
         }
+        self.replace_visible(subtree, position, removed);
+        if (position..position + removed).contains(&selected) {
+            self.focus(position);
+        }
+    }
+
+    fn install_keys(self: &Rc<Self>) {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::Key;
+            if !modifiers.is_empty() || !matches!(key, Key::Left | Key::Right) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(tree) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(file) = tree.selected() else {
+                return glib::Propagation::Proceed;
+            };
+            let collapsed = tree.collapsed.borrow().contains(&file.path);
+            match key {
+                Key::Right if file.is_directory && !collapsed => {
+                    let next = tree.selection.selected() + 1;
+                    if tree.at(next).is_some_and(|child| child.depth > file.depth) {
+                        tree.focus(next);
+                    }
+                }
+                Key::Left if !file.is_directory || collapsed => {
+                    if let Some((parent, _)) = file.path.rsplit_once('/') {
+                        if let Some(position) = tree.position(parent) {
+                            tree.focus(position);
+                        }
+                    }
+                }
+                _ if file.is_directory => tree.toggle(&file.path),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        self.list.add_controller(keys);
     }
 }
 
@@ -3397,6 +3435,16 @@ fn build_document_search_dialog(
     let status = gtk::Label::new(None);
     status.add_css_class("muted");
     status.set_halign(gtk::Align::Start);
+    let hint = "Enter for next · Shift+Enter for previous";
+    status.set_text(hint);
+    find.connect_changed({
+        let status = status.clone();
+        move |_| status.set_text(hint)
+    });
+    case_sensitive.connect_toggled({
+        let status = status.clone();
+        move |_| status.set_text(hint)
+    });
     let controls = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let previous = gtk::Button::with_label("Previous");
     let next = gtk::Button::with_label("Next");
@@ -3426,11 +3474,11 @@ fn build_document_search_dialog(
                 return;
             }
             match select_document_match(&buffer, &query, case_sensitive.is_active(), backwards) {
-                Ok(true) => {
-                    status.set_text("");
-                    editor.grab_focus();
+                Ok(Some((index, count))) => {
+                    status.set_text(&format!("{index} of {count}"));
+                    editor.scroll_to_mark(&buffer.get_insert(), 0.1, false, 0.0, 0.0);
                 }
-                Ok(false) => status.set_text("No matches"),
+                Ok(None) => status.set_text("No matches"),
                 Err(error) => status.set_text(&error),
             }
         })
@@ -3447,6 +3495,21 @@ fn build_document_search_dialog(
         let select_match = select_match.clone();
         move |_| select_match(false)
     });
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let select_match = select_match.clone();
+        move |_, key, _, modifiers| {
+            if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+                && modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+            {
+                select_match(true);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    find.add_controller(keys);
     replace_one.connect_clicked({
         let buffer = buffer.clone();
         let find = find.clone();
@@ -3482,22 +3545,23 @@ fn build_document_search_dialog(
                 status.set_text("Enter text to find");
                 return;
             };
-            let source = buffer_text(&buffer);
-            let count = regex.find_iter(&source).count();
+            let ranges = document_match_offsets(&regex, &buffer_text(&buffer));
+            let count = ranges.len();
             if count == 0 {
                 status.set_text("No matches");
                 return;
             }
-            let ranges = document_match_offsets(&regex, &source);
+            let replacement = replace.text();
             buffer.begin_user_action();
             for (start, end) in ranges.into_iter().rev() {
                 let mut start = buffer.iter_at_offset(start);
                 let mut end = buffer.iter_at_offset(end);
                 buffer.delete(&mut start, &mut end);
-                buffer.insert(&mut start, &replace.text());
+                buffer.insert(&mut start, &replacement);
             }
             buffer.end_user_action();
-            status.set_text(&format!("Replaced {count} match(es)"));
+            let noun = if count == 1 { "match" } else { "matches" };
+            status.set_text(&format!("Replaced {count} {noun}"));
         }
     });
 
@@ -3536,31 +3600,34 @@ fn select_document_match(
     query: &str,
     case_sensitive: bool,
     backwards: bool,
-) -> Result<bool, String> {
+) -> Result<Option<(usize, usize)>, String> {
     let source = buffer_text(buffer);
     let regex = document_regex(query, case_sensitive)?;
     let matches = document_match_offsets(&regex, &source);
     if matches.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let cursor = buffer.iter_at_mark(&buffer.get_insert()).offset();
-    let selected = if backwards {
+    let cursor = match buffer.selection_bounds() {
+        Some((start, _)) if backwards => start.offset(),
+        Some((_, end)) => end.offset(),
+        None => buffer.cursor_position(),
+    };
+    let index = if backwards {
         matches
             .iter()
-            .rev()
-            .find(|(_, end)| *end < cursor)
-            .unwrap_or_else(|| matches.last().expect("non-empty matches"))
+            .rposition(|(_, end)| *end <= cursor)
+            .unwrap_or(matches.len() - 1)
     } else {
         matches
             .iter()
-            .find(|(start, _)| *start >= cursor)
-            .unwrap_or_else(|| matches.first().expect("non-empty matches"))
+            .position(|(start, _)| *start >= cursor)
+            .unwrap_or(0)
     };
-    let (start_offset, end_offset) = *selected;
+    let (start_offset, end_offset) = matches[index];
     let start = buffer.iter_at_offset(start_offset);
     let end = buffer.iter_at_offset(end_offset);
     buffer.select_range(&start, &end);
-    Ok(true)
+    Ok(Some((index + 1, matches.len())))
 }
 
 fn cancel_timer(pending: &RefCell<Option<glib::SourceId>>) {
@@ -4329,6 +4396,7 @@ mod tests {
         preview_point, reusable_preview_pages, should_uncomment_lines, svg_aspect_ratio,
         PreviewZoom,
     };
+    use typsmthng_gtk::backend::rendered_preview::prepare_preview;
 
     #[test]
     #[ignore = "requires a display; run one exact filter under Xvfb"]
@@ -5390,25 +5458,17 @@ mod tests {
         );
         // The production crop removes the right half before the cached texture is magnified.
         let notes_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="100pt" viewBox="0 0 400 100"><rect width="200" height="100" fill="red"/><rect x="200" width="200" height="100" fill="blue"/></svg>"##;
-        let cropped = typsmthng_gtk::backend::rendered_preview::prepare_preview(
-            typsmthng_gtk::backend::CompileOutput {
-                artifact: Some(vec![typsmthng_gtk::backend::SvgPage {
-                    page: 1,
-                    svg: notes_svg.into(),
-                    width_points: Some(400.0),
-                    height_points: Some(100.0),
-                }]),
-                diagnostics: Vec::new(),
-                stdout: String::new(),
-                stderr: String::new(),
-                elapsed: Duration::ZERO,
-            },
+        let cropped = prepare_preview(
+            vec![typsmthng_gtk::backend::SvgPage {
+                page: 1,
+                svg: notes_svg.into(),
+                width_points: Some(400.0),
+                height_points: Some(100.0),
+            }],
+            None,
             "auto",
-        )
-        .unwrap()
-        .artifact
-        .unwrap();
-        workspace.set_preview_files(&cropped.paths);
+        );
+        workspace.set_compiled_preview(&cropped.pages, "main.typ");
         drive(200);
         let slide = workspace.preview_pictures.borrow()[0].widget.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5657,16 +5717,7 @@ mod tests {
             .artifact
             .unwrap();
         let map = preview.source_map.clone();
-        let paths = preview
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(index, page)| {
-                let path = directory.path().join(format!("page-{index}.svg"));
-                std::fs::write(&path, &page.svg).unwrap();
-                path
-            })
-            .collect::<Vec<_>>();
+        let prepared = prepare_preview(preview.pages, Some(&map), "whole");
         workspace.show_text_file("main.typ", source);
         workspace.set_project(
             "Navigation review",
@@ -5681,7 +5732,7 @@ mod tests {
         );
         workspace.set_compile_status("Compiled document");
         workspace.set_source_map(Some(map.clone()));
-        workspace.set_compiled_preview(&paths, "main.typ");
+        workspace.set_compiled_preview(&prepared.pages, "main.typ");
         drive(Duration::from_millis(200));
         assert_eq!(map.headings().len(), 3);
         assert!(workspace.compiled_headings.is_sensitive() && workspace.source_jump.is_sensitive());
@@ -5823,23 +5874,11 @@ mod tests {
             .unwrap()
             .artifact
             .unwrap();
-        let cropped = typsmthng_gtk::backend::rendered_preview::prepare_preview(
-            typsmthng_gtk::backend::CompileOutput {
-                artifact: Some(notes.pages),
-                diagnostics: Vec::new(),
-                stdout: String::new(),
-                stderr: String::new(),
-                elapsed: Duration::ZERO,
-            },
-            "right-half",
-        )
-        .unwrap()
-        .artifact
-        .unwrap();
+        let cropped = prepare_preview(notes.pages, Some(&notes.source_map), "right-half");
         workspace.show_text_file("main.typ", notes_source);
         workspace.set_source_map(Some(notes.source_map));
         workspace.preview_zoom.set(PreviewZoom::FitWidth);
-        workspace.set_compiled_preview(&cropped.paths, "main.typ");
+        workspace.set_compiled_preview(&cropped.pages, "main.typ");
         drive(Duration::from_millis(100));
         let cursor = notes_source[..notes_source.find("Slide words").unwrap()]
             .chars()
@@ -6032,6 +6071,24 @@ mod tests {
         use typsmthng_gtk::backend::{preview::PreviewCompiler, CompileOptions, Project};
         adw::init().unwrap();
         super::super::install_css();
+        let buffer = sourceview5::Buffer::new(None::<&gtk::TextTagTable>);
+        buffer.set_text("é🙂 éé");
+        buffer.place_cursor(&buffer.start_iter());
+        for (backwards, index, offset) in [
+            (false, 1, 0),
+            (false, 2, 3),
+            (false, 3, 4),
+            (true, 2, 3),
+            (true, 1, 0),
+            (true, 3, 4),
+            (false, 1, 0),
+        ] {
+            assert_eq!(
+                select_document_match(&buffer, "é", true, backwards).unwrap(),
+                Some((index, 3))
+            );
+            assert_eq!(buffer.selection_bounds().unwrap().0.offset(), offset);
+        }
         let application = gtk::Application::builder()
             .application_id("dev.typsmthng.PreviewTest")
             .build();
@@ -6107,13 +6164,13 @@ mod tests {
         workspace.set_project("Homework", &files);
         workspace.show_text_file("hw1/main.typ", "draft");
         drive(Duration::from_millis(150));
-        let folder = workspace.file_list.row_at_index(0).unwrap();
-        let child = workspace.file_list.row_at_index(1).unwrap();
-        let reference = workspace.file_list.row_at_index(2).unwrap();
+        let tree = &workspace.file_tree;
+        let folder = tree.list.first_child().unwrap();
+        let reference = folder.next_sibling().unwrap().next_sibling().unwrap();
         assert!(folder.height() <= 36, "folder rows should stay compact");
         assert!(reference.height() <= 36, "file rows should stay compact");
         let reference_name = reference
-            .child()
+            .first_child()
             .unwrap()
             .first_child()
             .unwrap()
@@ -6131,26 +6188,26 @@ mod tests {
             reference_name.tooltip_text().as_deref(),
             Some(files[2].path.as_str())
         );
-        assert_eq!(workspace.file_list.selected_row(), Some(child.clone()));
-        workspace
-            .file_list
-            .emit_by_name::<()>("row-activated", &[&folder]);
-        assert!(
-            !child.is_visible(),
+        assert_eq!(tree.selected().unwrap().path, "hw1/main.typ");
+        tree.list.emit_by_name::<()>("activate", &[&0_u32]);
+        assert_eq!(
+            tree.at(1).unwrap(),
+            files[2],
             "folder row clicks should collapse children"
         );
         assert_eq!(
-            workspace.file_list.selected_row(),
-            Some(folder.clone()),
+            tree.selected().unwrap().path,
+            "hw1",
             "collapsing the active file's folder should select its visible parent"
         );
         workspace.set_current_path("hw1/main.typ");
-        assert!(
-            child.is_visible(),
+        assert_eq!(
+            tree.at(1).unwrap(),
+            files[1],
             "opening a nested file should reveal its ancestors"
         );
-        let keys = workspace
-            .file_list
+        let keys = tree
+            .list
             .observe_controllers()
             .into_iter()
             .filter_map(Result::ok)
@@ -6163,14 +6220,17 @@ mod tests {
             )
         };
         assert!(press(gtk::gdk::Key::Left));
-        assert_eq!(workspace.file_list.selected_row(), Some(folder.clone()));
-        assert!(folder.has_focus(), "Left should focus the parent folder");
+        assert_eq!(tree.selected().unwrap().path, "hw1");
+        assert!(
+            tree.list.first_child().unwrap().has_focus(),
+            "Left should focus the parent folder"
+        );
         assert!(press(gtk::gdk::Key::Left));
-        assert!(!child.is_visible());
+        assert_eq!(tree.at(1).unwrap(), files[2]);
         assert!(press(gtk::gdk::Key::Right));
-        assert!(child.is_visible());
+        assert_eq!(tree.at(1).unwrap(), files[1]);
         assert!(press(gtk::gdk::Key::Right));
-        assert_eq!(workspace.file_list.selected_row(), Some(child));
+        assert_eq!(tree.selected().unwrap().path, "hw1/main.typ");
         files.push(FileRow {
             path: "new.typ".into(),
             name: "new.typ".into(),
@@ -6181,21 +6241,40 @@ mod tests {
         });
         workspace.set_project("Homework", &files);
         assert_eq!(
-            workspace.file_list.selected_row().unwrap().index(),
-            1,
+            tree.selected().unwrap().path,
+            "hw1/main.typ",
             "refreshing project files must retain the active file selection"
         );
-        let folder = workspace.file_list.row_at_index(0).unwrap();
-        workspace
-            .file_list
-            .emit_by_name::<()>("row-activated", &[&folder]);
+        tree.list.emit_by_name::<()>("activate", &[&0_u32]);
         files.pop();
         workspace.set_project("Homework", &files);
-        assert_eq!(workspace.file_list.selected_row().unwrap().index(), 0);
-        assert!(
-            !workspace.file_list.row_at_index(1).unwrap().is_visible(),
+        assert_eq!(tree.selected().unwrap().path, "hw1");
+        assert_eq!(
+            tree.at(1).unwrap(),
+            files[2],
             "refreshing files must preserve a deliberately collapsed active folder"
         );
+        workspace.set_preview_entry(Some("hw1/main.typ"));
+        workspace.set_current_path("hw1/main.typ");
+        assert!(tree.selected().unwrap().is_main);
+        assert!(!tree.at(3).unwrap().is_main);
+        let mut large = files.clone();
+        for n in 0..1000 {
+            large.push(FileRow {
+                path: format!("paper{n}.typ"),
+                name: format!("paper{n}.typ"),
+                ..files[1].clone()
+            });
+        }
+        workspace.set_project("Homework", &large);
+        workspace.set_current_path("paper999.typ");
+        drive(Duration::from_millis(150));
+        assert_eq!(tree.selected().unwrap().path, "paper999.typ");
+        assert!(
+            tree.list.observe_children().n_items() < tree.visible.n_items(),
+            "offscreen files should not all have widgets"
+        );
+        workspace.set_project("Homework", &files);
         let dir = tempfile::tempdir().unwrap();
         let source = format!(
             "#set page(width: 240pt, height: 180pt, margin: 20pt)\n{}$ integral_0^1 x dif x $",
@@ -6215,10 +6294,12 @@ mod tests {
             .unwrap();
         let map = preview.source_map.clone();
         workspace.show_text_file("main.typ", &source);
-        let page = dir.path().join("page.svg");
-        std::fs::write(&page, &preview.pages[0].svg).unwrap();
-        workspace.set_source_map(Some(preview.source_map));
-        workspace.set_compiled_preview(std::slice::from_ref(&page), "main.typ");
+        let show = |preview: typsmthng_gtk::backend::preview::Preview| {
+            let prepared = prepare_preview(preview.pages, Some(&preview.source_map), "whole");
+            workspace.set_source_map(Some(preview.source_map));
+            workspace.set_compiled_preview(&prepared.pages, "main.typ");
+        };
+        show(preview);
         drive(Duration::from_millis(100));
         let picture = workspace.preview_pictures.borrow()[0].widget.clone();
         let wait_for_page = |picture: &gtk::Picture| {
@@ -6276,8 +6357,7 @@ mod tests {
             .unwrap()
             .artifact
             .unwrap();
-        workspace.set_source_map(Some(preview.source_map));
-        workspace.set_compiled_preview(std::slice::from_ref(&page), "main.typ");
+        show(preview);
         assert_eq!(workspace.preview_pictures.borrow()[0].widget, picture);
         click.emit_by_name::<()>("released", &[&1_i32, &widget_x, &widget_y]);
         assert_eq!(
@@ -6322,9 +6402,7 @@ mod tests {
             })
             .expect("formula moved down in the new layout");
         assert!(new_y > y);
-        std::fs::write(&page, &preview.pages[0].svg).unwrap();
-        workspace.set_source_map(Some(preview.source_map));
-        workspace.set_compiled_preview(std::slice::from_ref(&page), "main.typ");
+        show(preview);
         let replacement = workspace.preview_pictures.borrow()[0].widget.clone();
         assert_ne!(replacement, picture);
         assert!(!super::super::page_paintable::is_current(&replacement));
@@ -6492,10 +6570,8 @@ mod tests {
                 .unwrap()
                 .artifact
                 .unwrap();
-            std::fs::write(&page, &preview.pages[0].svg).unwrap();
             workspace.show_text_file("main.typ", source);
-            workspace.set_source_map(Some(preview.source_map));
-            workspace.set_compiled_preview(std::slice::from_ref(&page), "main.typ");
+            show(preview);
             workspace.set_view_mode(ViewMode::Split);
             drive(Duration::from_millis(200));
             let picture = workspace.preview_pictures.borrow()[0].clone();

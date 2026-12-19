@@ -128,24 +128,25 @@ Linux CI also starts the application in Xvfb with `--smoke-test`, then compiles 
 
 ## Presentation controls
 
-Start presentation with `Ctrl+Shift+P` or `F5`. Start presenter view with `Ctrl+Alt+P`. On macOS, use Command in place of Control.
+Start a single-window show with `F5` or `Ctrl+Shift+P`. Use `Shift+F5` or `Ctrl+Alt+P` for a presenter console and a separate audience window. The console keeps the slide and notes visible while you blank the audience display. On macOS, use Command in place of Control.
 
 - Next slide: Right, Down, Page Down, Space, Enter, N, or J
 - Previous slide: Left, Up, Page Up, Backspace, P, or K
 - First or last slide: Home or End
-- Jump to a slide: type its number, then press Enter
+- Jump to a slide: type its number, then press Enter. Escape or Backspace cancels the jump.
 - Black or white screen: B or period, W or comma
 - Laser, pen, highlighter, eraser: L, D, H, E
-- Clear the current slide: C or Delete
-- Slide grid and notes: G or O, S
+- Undo the last stroke on this slide: `Ctrl+Z`. Clear all strokes on this slide: C or Delete.
+- Open the thumbnail grid: G or O. Toggle notes and the next slide: S.
 - Pause or reset the timer: T, R
 - Fullscreen: F or F11
 - End: Escape
 
-Speaker notes live next to the deck as `<deck>.notes.md`. Annotation points use slide-relative coordinates, so the presenter and audience windows draw the same strokes at different sizes.
+Speaker notes save next to the deck as `<deck>.notes.md`. While typing notes, press Escape once to return to slide shortcuts. In a single-window show, everyone looking at that window can see any notes you open. In presenter view, share only the audience window. Both windows show annotations as you draw.
 
 ## Editor shortcuts
 
+- Find and replace: `Ctrl+F` or `Ctrl+H`. Press Enter for the next match or Shift+Enter for the previous one.
 - Save, compile, or export PDF: `Ctrl+S`, `Ctrl+Enter`, `Ctrl+Shift+E`
 - Search, settings, or file tree: `Ctrl+K`, `Ctrl+,`, `Ctrl+\`
 - Toggle comments or duplicate selected lines: `Ctrl+/`, `Ctrl+D`

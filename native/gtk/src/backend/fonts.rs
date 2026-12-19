@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::backend::error::{BackendError, Result};
-use crate::backend::{EntryKind, FileContent, Project};
+use crate::backend::{FileContent, Project};
 
 /// CSS2 style requests for GTK UI/editor use, most complete first. CSS2
 /// rejects styles a family lacks with HTTP 400, so fall back step by step.
@@ -168,10 +168,7 @@ impl GoogleFontCache {
         let mut families = extract_typst_font_families(current_source)
             .into_iter()
             .collect::<BTreeSet<_>>();
-        for entry in project.entries(false)? {
-            if entry.kind != EntryKind::File || !entry.path.ends_with(".typ") {
-                continue;
-            }
+        for entry in project.typst_files(false)? {
             if let Ok(file) = project.read_file(&entry.path) {
                 if let FileContent::Text(text) = file.content {
                     families.extend(extract_typst_font_families(&text));

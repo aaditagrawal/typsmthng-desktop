@@ -1,159 +1,152 @@
-//! Cached SVG pages and presentation-note crops, independent of GTK.
-use std::path::PathBuf;
+//! Immutable page sources shared by the editor, presenter, and audience.
+use std::sync::{Arc, LazyLock};
 
-use super::{BackendError, CompileOutput, Result, SvgPage};
+use sha2::{Digest, Sha256};
 
+use super::{preview::SourceMap, SvgPage};
+
+#[derive(Clone)]
+pub enum PageSource {
+    Svg(Arc<[u8]>),
+    Typst(typst_layout::Page),
+}
+
+pub struct PreparedPage {
+    pub source: PageSource,
+    pub fingerprint: [u8; 32],
+    pub dimensions: Option<(f64, f64)>,
+}
+
+impl PreparedPage {
+    fn new(svg: String, dimensions: Option<(f64, f64)>, page: Option<typst_layout::Page>) -> Self {
+        // SVG identity ignores source-only edits that change Typst's spans.
+        let fingerprint = Sha256::digest(svg.as_bytes()).into();
+        let source = match page {
+            Some(page) => PageSource::Typst(page),
+            None => PageSource::Svg(Arc::from(svg.into_bytes())),
+        };
+        Self {
+            source,
+            fingerprint,
+            dimensions,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct PreparedPreview {
-    pub cache: tempfile::TempDir,
-    pub paths: Vec<PathBuf>,
-    pub rendered_notes: Vec<Option<PathBuf>>,
+    pub pages: Vec<PreparedPage>,
+    pub rendered_notes: Vec<Option<PreparedPage>>,
 }
 
 pub fn prepare_preview(
-    output: CompileOutput<Vec<SvgPage>>,
+    pages: Vec<SvgPage>,
+    map: Option<&SourceMap>,
     notes_layout: &str,
-) -> Result<CompileOutput<PreparedPreview>> {
-    let artifact = output
-        .artifact
-        .map(|pages| -> Result<PreparedPreview> {
-            let cache = tempfile::tempdir().map_err(|error| BackendError::Io {
-                path: std::env::temp_dir(),
-                source: error,
-            })?;
-            let split_notes = match notes_layout {
-                "right-half" => true,
-                "whole" => false,
-                _ => {
-                    !pages.is_empty()
-                        && pages.iter().all(|page| {
-                            page.width_points.zip(page.height_points).is_some_and(
-                                |(width, height)| height > 0.0 && width / height >= 2.6,
-                            )
-                        })
-                }
+) -> PreparedPreview {
+    let split = match notes_layout {
+        "right-half" => true,
+        "whole" => false,
+        _ => pages.iter().all(|page| {
+            page.width_points
+                .zip(page.height_points)
+                .is_some_and(|(w, h)| h > 0.0 && w / h >= 2.6)
+        }),
+    };
+    let mut preview = PreparedPreview::default();
+    for (index, page) in pages.into_iter().enumerate() {
+        let size = page
+            .width_points
+            .zip(page.height_points)
+            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
+        if let Some((width, height)) = size.filter(|_| split) {
+            // Crops must keep the full page coordinate system, including gradients.
+            let half = width / 2.0;
+            let crop = |x| {
+                PreparedPage::new(
+                    crop_svg(&page.svg, x, half, height),
+                    Some((half, height)),
+                    None,
+                )
             };
-            let mut paths = Vec::with_capacity(pages.len());
-            let mut rendered_notes = Vec::with_capacity(pages.len());
-            for page in pages {
-                let path = cache.path().join(format!("page-{:04}.svg", page.page));
-                let valid_dimensions =
-                    page.width_points
-                        .zip(page.height_points)
-                        .is_some_and(|(width, height)| {
-                            width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0
-                        });
-                let (slide_svg, note_svg) = if split_notes && valid_dimensions {
-                    let width = page.width_points.unwrap_or_default();
-                    let height = page.height_points.unwrap_or_default();
-                    (
-                        crop_svg(&page.svg, 0.0, width / 2.0, height),
-                        Some(crop_svg(&page.svg, width / 2.0, width / 2.0, height)),
-                    )
-                } else {
-                    (page.svg, None)
-                };
-                std::fs::write(&path, slide_svg).map_err(|error| BackendError::Io {
-                    path: path.clone(),
-                    source: error,
-                })?;
-                paths.push(path);
-                let note_path = note_svg.and_then(|svg| {
-                    let path = cache.path().join(format!("notes-{:04}.svg", page.page));
-                    std::fs::write(&path, svg).ok().map(|()| path)
-                });
-                rendered_notes.push(note_path);
-            }
-            Ok(PreparedPreview {
-                cache,
-                paths,
-                rendered_notes,
-            })
-        })
-        .transpose()?;
-    Ok(CompileOutput {
-        artifact,
-        diagnostics: output.diagnostics,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        elapsed: output.elapsed,
-    })
+            preview.pages.push(crop(0.0));
+            preview.rendered_notes.push(Some(crop(half)));
+        } else {
+            preview.pages.push(PreparedPage::new(
+                page.svg,
+                size,
+                map.and_then(|map| map.page(index)),
+            ));
+            preview.rendered_notes.push(None);
+        }
+    }
+    preview
 }
 
 fn crop_svg(svg: &str, x: f64, width: f64, height: f64) -> String {
-    let view_box = regex::Regex::new(r#"\bviewBox="[^"]*""#).unwrap();
-    let root_width = regex::Regex::new(r#"\bwidth="[0-9.]+(?:pt)?""#).unwrap();
-    let svg = view_box
-        .replacen(
-            svg,
-            1,
-            format!("viewBox=\"{x:.3} 0 {width:.3} {height:.3}\""),
-        )
-        .into_owned();
-    root_width
+    static VIEW_BOX: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"\bviewBox="[^"]*""#).unwrap());
+    static WIDTH: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"\bwidth="[0-9.]+(?:pt)?""#).unwrap());
+    let svg = VIEW_BOX.replacen(
+        svg,
+        1,
+        format!("viewBox=\"{x:.3} 0 {width:.3} {height:.3}\""),
+    );
+    WIDTH
         .replacen(&svg, 1, format!("width=\"{width:.3}pt\""))
         .into_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use super::*;
 
-    fn preview_output(dimensions: &[(f64, f64)]) -> super::CompileOutput<Vec<super::SvgPage>> {
-        super::CompileOutput {
-            artifact: Some(dimensions.iter().enumerate().map(|(index, &(width, height))| {
-                super::SvgPage {
-                    page: index + 1,
-                    svg: format!(r#"<svg width="{width}pt" height="{height}pt" viewBox="0 0 {width} {height}"><text>slide</text></svg>"#),
-                    width_points: Some(width),
-                    height_points: Some(height),
-                }
-            }).collect()),
-            diagnostics: Vec::new(),
-            stdout: "compiler output".into(),
-            stderr: String::new(),
-            elapsed: std::time::Duration::from_millis(12),
+    fn page(width: f64, height: f64) -> SvgPage {
+        SvgPage {
+            page: 1,
+            svg: format!(
+                r#"<svg width="{width}pt" height="{height}pt" viewBox="0 0 {width} {height}"><text>slide</text></svg>"#
+            ),
+            width_points: Some(width),
+            height_points: Some(height),
         }
     }
 
+    fn svg(page: &PreparedPage) -> &str {
+        let PageSource::Svg(bytes) = &page.source else {
+            panic!("expected SVG")
+        };
+        std::str::from_utf8(bytes).unwrap()
+    }
+
     #[test]
-    fn prepared_preview_splits_ultrawide_notes_and_owns_cache_lifetime() {
-        let result = super::prepare_preview(preview_output(&[(1200.0, 400.0)]), "auto").unwrap();
-        assert_eq!(result.stdout, "compiler output");
-        assert_eq!(result.elapsed.as_millis(), 12);
-        let preview = result.artifact.unwrap();
-        let slide = fs::read_to_string(&preview.paths[0]).unwrap();
-        assert!(slide.contains(r#"viewBox="0.000 0 600.000 400.000""#));
-        let notes = fs::read_to_string(preview.rendered_notes[0].as_ref().unwrap()).unwrap();
-        assert!(notes.contains(r#"viewBox="600.000 0 600.000 400.000""#));
-        let cache_path = preview.cache.path().to_path_buf();
-        assert!(cache_path.is_dir());
-        drop(preview);
-        assert!(!cache_path.exists());
+    fn prepared_preview_splits_ultrawide_notes() {
+        let preview = prepare_preview(vec![page(1200.0, 400.0)], None, "auto");
+        let slide = &preview.pages[0];
+        let notes = preview.rendered_notes[0].as_ref().unwrap();
+        assert!(svg(slide).contains(r#"viewBox="0.000 0 600.000 400.000""#));
+        assert!(svg(notes).contains(r#"viewBox="600.000 0 600.000 400.000""#));
+        assert_ne!(slide.fingerprint, notes.fingerprint);
+        assert_eq!(slide.dimensions, Some((600.0, 400.0)));
     }
 
     #[test]
     fn prepared_preview_respects_mixed_pages_and_layout_overrides() {
-        for (layout, dimensions, split) in [
-            ("auto", vec![(1200.0, 400.0), (600.0, 800.0)], false),
-            ("whole", vec![(1200.0, 400.0)], false),
-            ("right-half", vec![(1200.0, 800.0)], true),
+        for (layout, pages, split) in [
+            ("auto", vec![page(1200.0, 400.0), page(600.0, 800.0)], false),
+            ("whole", vec![page(1200.0, 400.0)], false),
+            ("right-half", vec![page(1200.0, 800.0)], true),
         ] {
-            let preview = super::prepare_preview(preview_output(&dimensions), layout)
-                .unwrap()
-                .artifact
-                .unwrap();
-            assert_eq!(preview.paths.len(), dimensions.len());
+            let count = pages.len();
+            let preview = prepare_preview(pages, None, layout);
+            assert_eq!(preview.pages.len(), count);
+            assert_eq!(preview.rendered_notes.len(), count);
             assert!(preview
                 .rendered_notes
                 .iter()
-                .all(|path| path.is_some() == split));
+                .all(|note| note.is_some() == split));
         }
-        let mut failed = preview_output(&[]);
-        failed.artifact = None;
-        failed.stderr = "compile failure".into();
-        let result = super::prepare_preview(failed, "auto").unwrap();
-        assert!(result.artifact.is_none());
-        assert_eq!(result.stderr, "compile failure");
     }
 
     #[test]
@@ -164,16 +157,11 @@ mod tests {
             (Some(0.0), Some(400.0)),
             (Some(f64::NAN), Some(400.0)),
         ] {
-            let mut output = preview_output(&[(1200.0, 400.0)]);
-            let page = &mut output.artifact.as_mut().unwrap()[0];
-            page.width_points = dimensions.0;
-            page.height_points = dimensions.1;
+            let mut page = page(1200.0, 400.0);
+            (page.width_points, page.height_points) = dimensions;
             let original = page.svg.clone();
-            let preview = super::prepare_preview(output, "right-half")
-                .unwrap()
-                .artifact
-                .unwrap();
-            assert_eq!(fs::read_to_string(&preview.paths[0]).unwrap(), original);
+            let preview = prepare_preview(vec![page], None, "right-half");
+            assert_eq!(svg(&preview.pages[0]), original);
             assert!(preview.rendered_notes[0].is_none());
         }
     }

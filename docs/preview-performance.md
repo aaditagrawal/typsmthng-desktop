@@ -94,8 +94,9 @@ of the viewport. Requests replace queued work for the same page; obsolete
 results are discarded. Leaving that region releases the page texture. The
 queue holds at most 64 requests, and an image is capped at 32 megapixels.
 
-Reading numeric SVG header dimensions avoids decoding every page on GTK's
-thread. Unchanged pages retain their cached image through partial recompiles.
+The compile worker sends GTK each page's dimensions and SVG fingerprint, so
+GTK can reuse unchanged pages without opening temporary files. Imported SVGs
+use numeric header dimensions. Unchanged pages keep their cached images.
 Changed pages retain the previous image until new pixels arrive, and source
 clicks wait for those pixels so they cannot navigate using a mismatched layout.
 
@@ -125,11 +126,12 @@ done
 
 ## Direct Typst rendering
 
-Compiled editor pages now render directly from the immutable Typst page, using
-`typst-render` 0.15.1. Its glyph rasterizer retains subpixel placement and caches
-glyph coverage between edits. The preview still produces SVG for page identity,
-hyperlinks, exports, and presentation. Imported SVGs and cropped presentation
-pages continue to use the platform SVG loader.
+The editor, presenter, audience and slide grid render from the same immutable
+Typst pages using `typst-render` 0.15.1. Its glyph rasterizer retains subpixel
+placement and caches glyph coverage between edits. The preview still produces
+SVG for page identity. Double-width decks keep the cropped slide and notes as
+separate in-memory SVGs so both retain the original page's coordinate system.
+These crops and imported SVGs use the platform SVG loader.
 
 The renderer uses the surface's actual fractional display scale, rather than
 the widget's rounded integer scale factor. At 125%, for example, a 480-pixel
@@ -244,8 +246,36 @@ dbus-run-session -- xvfb-run -a -s '-screen 0 3840x2400x24' \
 Ordinary Space and Backspace checks inspect adjacent GTK text iterators before
 reading the full buffer. Math delimiter edits still use Typst's parser when
 needed. Minimap headings retain their buttons across edits and scroll updates;
-only changed labels, positions, and click targets are updated. Project main-file
-discovery and compile-option file reads run on the compilation worker.
+only changed labels, positions, and click targets are updated. A hidden minimap
+waits until it is shown to refresh its headings.
+
+The file tree now uses `GtkListView` so offscreen files need no permanent
+widgets. Switching files moves the preview marker without rebuilding the tree.
+During typing, the compiler checks the open file and its ancestors against the
+project's ignore rules. Hover no longer queues a project index ahead of the
+next preview. GTK receives the result when it is ready instead of polling every
+20 ms. The configured typing delay still applies.
+
+### Time from keypress to visible preview
+
+Measured December 19, 2026, against `5530486` on the same two-core Linux orb,
+using debug builds, GTK 4.18, Cairo and Xvfb. Opening `main.typ` in a project
+with 300 folders of 50 empty PNG files took 20.44 s before and 1.30 s after
+in one run of each build. This is time to the app's window-ready signal,
+not time to the first rendered page.
+
+| Project | Median before | Median after |
+| --- | ---: | ---: |
+| One-page document alone | 156 ms | 139 ms |
+| Same document with 15,000 unused assets | 3,778 ms | 140 ms |
+
+The pointer stayed over the source so GTK could request hover information.
+XTest replaced one digit at a time, alternating the page fill between two
+colors. The timer ran from the digit keypress until the preview pixel changed,
+sampled every 2 ms. Each median covers 12 edits after two warmups with the
+default 100 ms compile delay and autosave enabled. This measures the cost of
+an asset-heavy project in a development build. It does not predict release
+performance, monitor latency, or the time to lay out a complex document.
 
 The following display tests report timings for the math key handler, minimap
 label updates, and a 160-line math document receiving 64 timed edits while

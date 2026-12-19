@@ -182,11 +182,12 @@ impl ExternalWatcher {
 
 fn visible_relative_path(root: &Path, path: &Path) -> Option<String> {
     let relative = relative_path_from_root(root, path)?;
-    let preview_wrapper = relative
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| name.starts_with(".typsmthng-preview-") && name.ends_with(".typ"));
-    (!preview_wrapper).then_some(relative)
+    // Ignore the staging file, not the rename destination. The destination
+    // still has to match the saved fingerprint to suppress a tree refresh.
+    let name = relative.rsplit('/').next()?;
+    let temporary = name.starts_with(super::project::SAVE_PREFIX)
+        || (name.starts_with(".typsmthng-preview-") && name.ends_with(".typ"));
+    (!temporary).then_some(relative)
 }
 
 fn coalesce(events: Vec<ExternalEvent>) -> Vec<ExternalEvent> {
@@ -276,6 +277,19 @@ mod tests {
         watcher
             .suppress_own_write("main.typ", Duration::from_secs(2))
             .unwrap();
+        let staging = path.with_file_name(".typsmthng-save-abc123");
+        let atomic_save = || {
+            notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(staging.clone())
+                .add_path(path.clone())
+        };
+        sender
+            .send(Ok(
+                notify::Event::new(EventKind::Create(CreateKind::File)).add_path(staging.clone())
+            ))
+            .unwrap();
+        sender.send(Ok(atomic_save())).unwrap();
+        assert!(watcher.drain().unwrap().is_empty());
         for _ in 0..100 {
             sender
                 .send(Ok(
@@ -292,6 +306,10 @@ mod tests {
             .unwrap();
         assert!(watcher.drain().unwrap().is_empty());
         fs::write(&path, "external").unwrap();
+        sender.send(Ok(atomic_save())).unwrap();
+        let external = watcher.drain().unwrap();
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].path, "main.typ");
         for _ in 0..100 {
             sender
                 .send(Ok(

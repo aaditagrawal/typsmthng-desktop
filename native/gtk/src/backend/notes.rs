@@ -7,8 +7,24 @@ pub fn load(
     page_count: usize,
     inline: &[InlineNote],
 ) -> (Vec<String>, Vec<String>) {
-    let mut inline_notes = vec![String::new(); page_count];
+    let inline_notes = inline_text(context, page_count, inline);
     let mut sidecar_notes = vec![String::new(); page_count];
+    if let Some((project, current)) = context {
+        for (number, note) in parse_note_sections(&read_text(project, &sidecar_path(current))) {
+            if let Some(index) = number.checked_sub(1).filter(|index| *index < page_count) {
+                sidecar_notes[index] = note;
+            }
+        }
+    }
+    (inline_notes, sidecar_notes)
+}
+
+pub fn inline_text(
+    context: Option<(&Project, &str)>,
+    page_count: usize,
+    inline: &[InlineNote],
+) -> Vec<String> {
+    let mut inline_notes = vec![String::new(); page_count];
     for note in inline {
         if let Some(target) = note
             .page
@@ -22,13 +38,8 @@ pub fn load(
         }
     }
     let Some((project, current)) = context else {
-        return (inline_notes, sidecar_notes);
+        return inline_notes;
     };
-    for (number, note) in parse_note_sections(&read_text(project, &sidecar_path(current))) {
-        if let Some(index) = number.checked_sub(1).filter(|index| *index < page_count) {
-            sidecar_notes[index] = note;
-        }
-    }
     for (index, line) in read_text(project, current)
         .lines()
         .filter_map(|line| line.trim().strip_prefix("// note:").map(str::trim))
@@ -38,7 +49,7 @@ pub fn load(
             inline_notes[index] = line.to_string();
         }
     }
-    (inline_notes, sidecar_notes)
+    inline_notes
 }
 
 /// Save one zero-based slide. Blank text removes its section.

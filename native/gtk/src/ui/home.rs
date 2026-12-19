@@ -36,6 +36,7 @@ pub struct HomeView {
     pub root: gtk::Box,
     theme_button: super::appearance::ThemeButton,
     recent_list: gtk::FlowBox,
+    select_button: gtk::ToggleButton,
     recent_paths: Rc<std::cell::RefCell<Vec<String>>>,
     workspace_picker: gtk::DropDown,
     workspace_model: gtk::StringList,
@@ -111,7 +112,16 @@ impl HomeView {
         workspace_panel.append(&workspace_row);
         content.append(&workspace_panel);
 
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let heading = gtk::Label::new(Some("Projects"));
+        heading.add_css_class("title-3");
+        heading.set_halign(gtk::Align::Start);
+        heading.set_hexpand(true);
+        actions.append(&heading);
+        let create_button = gtk::Button::with_label("+  New Project");
+        create_button.add_css_class("new-project");
+        create_button.add_css_class("suggested-action");
+        create_button.set_tooltip_text(Some("Create a folder-backed project (Ctrl+N)"));
         let open_button = gtk::Button::with_label("Open folder…");
         open_button.add_css_class("flat");
         open_button.set_tooltip_text(Some("Open an existing Typst project (Ctrl+O)"));
@@ -119,12 +129,10 @@ impl HomeView {
         template_button.add_css_class("flat");
         let select_button = gtk::ToggleButton::with_label("Select");
         select_button.add_css_class("flat");
-        actions.append(&open_button);
-        actions.append(&template_button);
         actions.append(&select_button);
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        actions.append(&spacer);
+        actions.append(&template_button);
+        actions.append(&open_button);
+        actions.append(&create_button);
         let assign_selected = gtk::Button::with_label("Move selected…");
         assign_selected.add_css_class("flat");
         assign_selected.set_sensitive(false);
@@ -133,6 +141,19 @@ impl HomeView {
         export_selected.set_sensitive(false);
         actions.append(&assign_selected);
         actions.append(&export_selected);
+        for button in [&assign_selected, &export_selected] {
+            select_button
+                .bind_property("active", button, "visible")
+                .sync_create()
+                .build();
+        }
+        for button in [&template_button, &open_button, &create_button] {
+            select_button
+                .bind_property("active", button, "visible")
+                .invert_boolean()
+                .sync_create()
+                .build();
+        }
         content.append(&actions);
 
         let recent_list = gtk::FlowBox::new();
@@ -145,11 +166,6 @@ impl HomeView {
         recent_list.set_homogeneous(true);
         recent_list.add_css_class("project-grid");
         content.append(&recent_list);
-        let create_button = gtk::Button::with_label("+  New Project");
-        create_button.add_css_class("new-project");
-        create_button.add_css_class("suggested-action");
-        create_button.set_tooltip_text(Some("Create a folder-backed project (Ctrl+N)"));
-        content.append(&create_button);
 
         let foot = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         foot.add_css_class("home-footer");
@@ -158,23 +174,47 @@ impl HomeView {
         import_button.add_css_class("flat");
         let export_button = gtk::Button::with_label("Export all…");
         export_button.add_css_class("flat");
+        export_button.set_tooltip_text(Some("Export all recent projects across workspaces"));
+        select_button
+            .bind_property("visible", &export_button, "visible")
+            .sync_create()
+            .build();
         foot.append(&import_button);
         foot.append(&export_button);
         content.append(&foot);
         center.set_center_widget(Some(&content));
         scroll.set_child(Some(&center));
         root.append(&scroll);
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed({
+            let select = select_button.clone();
+            move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape && select.is_active() {
+                    select.set_active(false);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        root.add_controller(keys);
         select_button.connect_toggled({
             let list = recent_list.clone();
+            let heading = heading.clone();
             move |button| {
+                foot.set_visible(!button.is_active());
                 list.unselect_all();
                 list.set_selection_mode(if button.is_active() {
                     gtk::SelectionMode::Multiple
                 } else {
                     gtk::SelectionMode::None
                 });
+                heading.set_text(if button.is_active() {
+                    "0 selected"
+                } else {
+                    "Projects"
+                });
                 button.set_label(if button.is_active() {
-                    "Cancel Select"
+                    "Cancel"
                 } else {
                     "Select"
                 });
@@ -256,9 +296,12 @@ impl HomeView {
             let assign_selected = assign_selected.clone();
             let export_selected = export_selected.clone();
             move |list| {
-                let has_selection = !list.selected_children().is_empty();
-                assign_selected.set_sensitive(has_selection);
-                export_selected.set_sensitive(has_selection);
+                let count = list.selected_children().len();
+                if list.selection_mode() == gtk::SelectionMode::Multiple {
+                    heading.set_text(&format!("{count} selected"));
+                }
+                assign_selected.set_sensitive(count > 0);
+                export_selected.set_sensitive(count > 0);
             }
         });
         assign_selected.connect_clicked({
@@ -278,6 +321,7 @@ impl HomeView {
             root,
             theme_button,
             recent_list,
+            select_button,
             recent_paths,
             workspace_picker,
             workspace_model,
@@ -311,6 +355,9 @@ impl HomeView {
     }
 
     pub fn set_recents(&self, projects: &[RecentProjectRow]) {
+        self.select_button.set_active(false);
+        self.select_button.set_visible(!projects.is_empty());
+        self.recent_list.set_can_target(!projects.is_empty());
         while let Some(child) = self.recent_list.first_child() {
             self.recent_list.remove(&child);
         }
@@ -324,10 +371,22 @@ impl HomeView {
             let empty = gtk::Box::new(gtk::Orientation::Vertical, 5);
             empty.set_margin_top(30);
             empty.set_margin_bottom(30);
-            let label = gtk::Label::new(Some("No projects yet"));
+            let (title, message) = if self.workspace_picker.selected() == 0 {
+                (
+                    "No projects yet",
+                    "Open a folder or create a project to begin.",
+                )
+            } else {
+                (
+                    "This workspace is empty",
+                    "Choose All projects, then Select and Move selected… to add projects here.",
+                )
+            };
+            let label = gtk::Label::new(Some(title));
             label.add_css_class("section-title");
             empty.append(&label);
-            let hint = gtk::Label::new(Some("Open a folder or create a project to begin."));
+            let hint = gtk::Label::new(Some(message));
+            hint.set_wrap(true);
             hint.add_css_class("muted");
             empty.append(&hint);
             self.recent_list.insert(&empty, -1);
@@ -338,6 +397,7 @@ impl HomeView {
             self.recent_paths.borrow_mut().push(project.path.clone());
             let row = gtk::FlowBoxChild::new();
             row.add_css_class("recent-row");
+            row.set_tooltip_text(Some(&project.path));
             let line = gtk::Box::new(gtk::Orientation::Vertical, 10);
             let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             line.set_margin_top(10);
@@ -380,6 +440,14 @@ impl HomeView {
             });
             let more = gtk::MenuButton::new();
             more.set_icon_name("view-more-symbolic");
+            more.set_tooltip_text(Some("Project actions"));
+            for action in [favorite.upcast_ref::<gtk::Widget>(), more.upcast_ref()] {
+                self.select_button
+                    .bind_property("active", action, "visible")
+                    .invert_boolean()
+                    .sync_create()
+                    .build();
+            }
             more.add_css_class("flat");
             let popover = gtk::Popover::new();
             let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);

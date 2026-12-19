@@ -14,9 +14,9 @@ use typsmthng_gtk::backend::app_fonts;
 use typsmthng_gtk::backend::{
     export_project, export_projects, import_project, import_projects, ArchiveLimits, BackendError,
     CompileOptions, CompileOutput, DiagnosticSeverity, EntryKind, ExportArtifact, ExportFormat,
-    ExternalEventKind, ExternalWatcher, FileContent, GoogleFontCache, InlineNote, PdfStandard,
-    Project, StateStore, Theme as BackendTheme, TypstTool, UniverseClient, UniverseTemplate,
-    UpdateClient, UpdateStatus, UserSettings, WindowState as BackendWindowState,
+    ExternalEventKind, ExternalWatcher, FileContent, GoogleFontCache, PdfStandard, Project,
+    StateStore, Theme as BackendTheme, TypstTool, UniverseClient, UniverseTemplate, UpdateClient,
+    UpdateStatus, UserSettings, WindowState as BackendWindowState,
 };
 
 use typsmthng_gtk::backend::imports::{
@@ -153,7 +153,6 @@ struct AppController {
     presentation: RefCell<Option<PresentationController>>,
     settings: RefCell<UiSettings>,
     hidden_files: RefCell<bool>,
-    render_cache: RefCell<Option<tempfile::TempDir>>,
     watcher: RefCell<Option<ExternalWatcher>>,
     preview_compiler: PreviewCompiler,
     compile_generation: Cell<u64>,
@@ -163,7 +162,7 @@ struct AppController {
     pending_fonts: RefCell<Option<(Project, String)>>,
     notes_in_flight: Cell<bool>,
     notes_generation: Cell<Option<u64>>,
-    pending_compile_source: RefCell<Option<String>>,
+    compile_pending: Cell<bool>,
     search_in_flight: Cell<bool>,
     pending_search: RefCell<Option<PendingSearch>>,
     /// The desktop's `gtk-font-name`, captured before any override.
@@ -182,7 +181,7 @@ struct CompileFinished {
     revision: u64,
     source_map: Option<Arc<SourceMap>>,
     main: String,
-    result: Result<(CompileOutput<PreparedPreview>, Vec<InlineNote>), String>,
+    result: Result<CompileOutput<PreparedPreview>, String>,
 }
 
 impl AppController {
@@ -302,7 +301,6 @@ impl AppController {
             presentation: RefCell::new(None),
             settings: RefCell::new(settings.clone()),
             hidden_files: RefCell::new(false),
-            render_cache: RefCell::new(None),
             watcher: RefCell::new(None),
             preview_compiler: PreviewCompiler::default(),
             compile_generation: Cell::new(0),
@@ -312,7 +310,7 @@ impl AppController {
             pending_fonts: RefCell::new(None),
             notes_in_flight: Cell::new(false),
             notes_generation: Cell::new(None),
-            pending_compile_source: RefCell::new(None),
+            compile_pending: Cell::new(false),
             search_in_flight: Cell::new(false),
             pending_search: RefCell::new(None),
             system_font: gtk::Settings::default()
@@ -611,10 +609,7 @@ impl AppController {
                     [0, 255, 1, 128]
                 );
                 this.select_file("main.typ".into());
-            } else if step > 18
-                && !this.compile_in_flight.get()
-                && this.pending_compile_source.borrow().is_none()
-            {
+            } else if step > 18 && !this.compile_in_flight.get() && !this.compile_pending.get() {
                 assert!(workspace.source_text().contains("interaction 12: café λ"));
                 assert!(workspace.source_text().contains("unscheduled final edit"));
                 assert!(std::fs::read_to_string(project.root().join("main.typ"))
@@ -645,19 +640,23 @@ impl AppController {
             let workspace = this.workspace.borrow().as_ref().unwrap().clone();
             let sidebar =
                 find_css_widget(workspace.root.upcast_ref(), "sidebar").expect("sidebar widget");
+            let preview =
+                find_css_widget(workspace.root.upcast_ref(), "preview-pane").expect("preview pane");
             // Adwaita decorations are included in the requested window size,
             // while widget allocations describe the usable content area.
-            if phase == 0 && (740..=780).contains(&workspace.root.width()) && !sidebar.is_visible()
+            if phase == 0
+                && (740..=780).contains(&workspace.root.width())
+                && !sidebar.is_visible()
+                && preview.width() >= 300
+                && workspace.editor.width() >= 300
             {
-                assert!(
-                    workspace.editor.width() >= 300,
-                    "narrow editor is too small"
-                );
                 phase = 1;
                 this.window.set_default_size(1280, 800);
             } else if phase == 1
                 && (1260..=1300).contains(&workspace.root.width())
                 && sidebar.is_visible()
+                && preview.width() >= 400
+                && workspace.editor.width() >= 350
             {
                 println!("TYPESMTHNG_RESIZE_READY {{\"narrow\":760,\"wide\":1280,\"sidebar_restored\":true}}");
                 super::smoke::capture_windows(&this.application);
@@ -666,10 +665,11 @@ impl AppController {
             }
             assert!(
                 started.elapsed() < Duration::from_secs(8),
-                "native resize smoke timed out: width={} sidebar={} editor={}",
+                "native resize smoke timed out: width={} sidebar={} editor={} preview={}",
                 workspace.root.width(),
                 sidebar.is_visible(),
-                workspace.editor.width()
+                workspace.editor.width(),
+                preview.width()
             );
             glib::ControlFlow::Continue
         });
@@ -985,7 +985,7 @@ impl AppController {
         }
         self.compile_generation
             .set(self.compile_generation.get().wrapping_add(1));
-        self.pending_compile_source.replace(None);
+        self.compile_pending.set(false);
         if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -1088,7 +1088,7 @@ impl AppController {
                     .set_project_root(project.root());
                 self.compile_generation
                     .set(self.compile_generation.get().wrapping_add(1));
-                self.pending_compile_source.replace(None);
+                self.compile_pending.set(false);
                 if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -1229,9 +1229,7 @@ impl AppController {
                     }
                     self.compiled_main.replace(None);
                 }
-                // A queued source belongs to the previous buffer. In particular,
-                // opening an asset must never save that source over the asset.
-                self.pending_compile_source.replace(None);
+                self.compile_pending.set(false);
                 if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -1243,6 +1241,11 @@ impl AppController {
                     {
                         self.show_error("Could not update project history", &error.to_string());
                     }
+                }
+                self.update_document_title(&project);
+                if let Some(workspace) = self.workspace.borrow().as_ref() {
+                    workspace
+                        .set_preview_entry(project.resolve_main_file(Some(&path)).ok().as_deref());
                 }
                 match file.content {
                     FileContent::Text(contents) => {
@@ -1265,7 +1268,6 @@ impl AppController {
                         }
                     }
                 }
-                self.refresh_project_files();
             }
             Err(error) => self.show_error("Could not open file", &error.to_string()),
         }
@@ -1371,23 +1373,14 @@ impl AppController {
         let Some(project) = self.project.borrow().clone() else {
             return;
         };
-        // Preview reads the editor buffer without writing it to disk. Saving
-        // has its own timer and may be disabled or delayed independently.
-        let current_source = self
-            .current_file
-            .borrow()
-            .clone()
-            .map(|path| (path, source.clone()));
         if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
             cancel.store(true, Ordering::Relaxed);
         }
         let generation = self.compile_generation.get().wrapping_add(1);
         self.compile_generation.set(generation);
         if self.compile_in_flight.get() {
-            if let Some(cancel) = self.compile_cancellation.borrow().as_ref() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-            self.pending_compile_source.replace(Some(source));
+            // Read the latest buffer when the worker is free, not a queued snapshot.
+            self.compile_pending.set(true);
             workspace.set_compile_status("Compilation queued…");
             return;
         }
@@ -1403,8 +1396,7 @@ impl AppController {
         let revision = workspace.revision();
         let compiler = self.preview_compiler.clone();
         let locale_paper = super::locale_page_size();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn({
+        let compile = gio::spawn_blocking({
             let current = self.current_file.borrow().clone();
             move || {
                 let mut source_map = None;
@@ -1426,65 +1418,47 @@ impl AppController {
                             options.font_paths.push(path);
                         }
                     }
-                    compiler.compile_with_source(&project, &main, current_source, &options)
+                    let overlay = current.map(|path| (path, source));
+                    compiler.compile_with_source(&project, &main, overlay, &options)
                 })()
-                .and_then(|output| {
-                    let output = CompileOutput {
-                        artifact: output.artifact.map(|preview| {
-                            source_map = Some(preview.source_map);
-                            preview.pages
-                        }),
-                        diagnostics: output.diagnostics,
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                        elapsed: output.elapsed,
-                    };
-                    let output = prepare_preview(output, &settings.presentation_notes_layout)?;
-                    Ok((output, Vec::new()))
+                .map(|output| CompileOutput {
+                    artifact: output.artifact.map(|preview| {
+                        let prepared = prepare_preview(
+                            preview.pages,
+                            Some(&preview.source_map),
+                            &settings.presentation_notes_layout,
+                        );
+                        source_map = Some(preview.source_map);
+                        prepared
+                    }),
+                    diagnostics: output.diagnostics,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                    elapsed: output.elapsed,
                 })
                 .map_err(|error| error.to_string());
-                let _ = sender.send(CompileFinished {
+                CompileFinished {
                     generation,
                     revision,
                     source_map,
                     main,
                     result,
-                });
+                }
             }
         });
         let weak = self.weak();
-        glib::timeout_add_local(Duration::from_millis(20), move || {
-            match receiver.try_recv() {
-                Ok(finished) => {
-                    if let Some(this) = weak.upgrade() {
-                        this.compile_in_flight.set(false);
-                        this.apply_compile_result(finished);
-                        let pending = this.pending_compile_source.borrow_mut().take();
-                        if pending.is_some() {
-                            if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                workspace.request_compile();
-                            }
-                        }
-                    }
-                    glib::ControlFlow::Break
+        glib::spawn_future_local(async move {
+            let finished = compile.await;
+            let Some(this) = weak.upgrade() else { return };
+            this.compile_in_flight.set(false);
+            if this.compile_pending.replace(false) {
+                if let Some(workspace) = this.workspace.borrow().as_ref() {
+                    workspace.request_compile();
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if let Some(this) = weak.upgrade() {
-                        this.compile_in_flight.set(false);
-                        let pending = this.pending_compile_source.borrow_mut().take();
-                        if pending.is_some() {
-                            if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                workspace.request_compile();
-                            }
-                        } else if let Some(workspace) = this.workspace.borrow().as_ref() {
-                            workspace.set_compile_status(
-                                "Compiler worker stopped. Compile again to retry.",
-                            );
-                        }
-                    }
-                    glib::ControlFlow::Break
-                }
+            } else if let Ok(finished) = finished {
+                this.apply_compile_result(finished);
+            } else if generation == this.compile_generation.get() {
+                workspace.set_compile_status("Compiler worker stopped. Compile again to retry.");
             }
         });
     }
@@ -1514,7 +1488,7 @@ impl AppController {
         if finished.revision != workspace.revision() {
             return;
         }
-        let (output, inline_notes) = match finished.result {
+        let output = match finished.result {
             Ok(output) => output,
             Err(error) => {
                 workspace.set_compile_error(&format!("Compile error: {error}"));
@@ -1550,22 +1524,14 @@ impl AppController {
             workspace.set_compile_error(&format!("Compile error: {detail}"));
             return;
         };
-        let PreparedPreview {
-            cache,
-            paths,
-            rendered_notes,
-        } = preview;
-        self.render_cache.replace(Some(cache));
         self.compiled_main.replace(Some(finished.main.clone()));
         self.compiled_revision
             .set(Some((finished.generation, finished.revision)));
         workspace.set_source_map(finished.source_map);
-        workspace.set_compiled_preview(&paths, &finished.main);
+        workspace.set_compiled_preview(&preview.pages, &finished.main);
         workspace.set_compile_status(&format!("Compiled in {} ms", output.elapsed.as_millis()));
         if let Some(presentation) = self.presentation.borrow().as_ref() {
-            let (inline_notes, sidecar_notes) =
-                self.load_presentation_notes(paths.len(), &inline_notes);
-            presentation.set_deck(paths, inline_notes, sidecar_notes, rendered_notes);
+            presentation.set_deck(preview);
         }
         self.request_presentation_notes();
     }
@@ -1627,14 +1593,18 @@ impl AppController {
         if self.notes_in_flight.get()
             || self.compile_in_flight.get()
             || self.notes_generation.get() == Some(self.compile_generation.get())
-            || self
-                .presentation
-                .borrow()
-                .as_ref()
-                .is_none_or(|view| view.window_count() == 0)
         {
             return;
         }
+        let Some(page_count) = self
+            .presentation
+            .borrow()
+            .as_ref()
+            .filter(|view| view.window_count() > 0)
+            .map(PresentationController::page_count)
+        else {
+            return;
+        };
         let (Some(project), Some(main)) = (
             self.project.borrow().clone(),
             self.compiled_main.borrow().clone(),
@@ -1660,38 +1630,39 @@ impl AppController {
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result =
+            let queried =
                 TypstTool::detect().and_then(|tool| tool.query_notes(&project, &main, &options));
-            let _ = sender.send(result);
+            let notes = notes::inline_text(
+                Some((&project, &main)),
+                page_count,
+                queried.as_deref().unwrap_or_default(),
+            );
+            let _ = sender.send((notes, queried.err()));
         });
         let weak = self.weak();
         glib::timeout_add_local(Duration::from_millis(20), move || {
-            let result = match receiver.try_recv() {
+            let (notes, error) = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(BackendError::Process("Notes worker stopped".into()))
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => (
+                    Vec::new(),
+                    Some(BackendError::Process("Notes worker stopped".into())),
+                ),
             };
             if let Some(this) = weak.upgrade() {
                 this.notes_in_flight.set(false);
                 if generation == this.compile_generation.get() {
-                    match result {
-                        Ok(notes) => {
-                            this.notes_generation.set(Some(generation));
-                            if let Some(presentation) = this.presentation.borrow().as_ref() {
-                                let (inline, _) =
-                                    this.load_presentation_notes(presentation.page_count(), &notes);
-                                presentation.set_inline_notes(inline);
-                            }
+                    if let Some(presentation) = this.presentation.borrow().as_ref() {
+                        presentation.set_inline_notes(notes);
+                    }
+                    if let Some(error) = error {
+                        if let Some(workspace) = this.workspace.borrow().as_ref() {
+                            workspace.set_compile_status(&format!(
+                                "Could not query speaker notes: {error}"
+                            ));
                         }
-                        Err(error) => {
-                            if let Some(workspace) = this.workspace.borrow().as_ref() {
-                                workspace.set_compile_status(&format!(
-                                    "Speaker notes unavailable: {error}"
-                                ));
-                            }
-                        }
+                    } else {
+                        this.notes_generation.set(Some(generation));
                     }
                 } else {
                     this.request_presentation_notes();
@@ -1699,16 +1670,6 @@ impl AppController {
             }
             glib::ControlFlow::Break
         });
-    }
-
-    fn load_presentation_notes(
-        &self,
-        page_count: usize,
-        inline: &[InlineNote],
-    ) -> (Vec<String>, Vec<String>) {
-        let project = self.project.borrow();
-        let current = self.compiled_main.borrow();
-        notes::load(project.as_ref().zip(current.as_deref()), page_count, inline)
     }
 
     fn save_presentation_note(&self, slide: usize, text: &str) -> bool {
@@ -2050,6 +2011,18 @@ impl AppController {
                 self.show_error("Presentation unavailable", "The document has no pages.");
                 return;
             }
+            if !self.end_active_presentation() {
+                return;
+            }
+            if let (Some(project), Some(main)) = (
+                self.project.borrow().as_ref(),
+                self.compiled_main.borrow().as_deref(),
+            ) {
+                let (inline, sidecar) =
+                    notes::load(Some((project, main)), presentation.page_count(), &[]);
+                presentation.set_notes(inline, sidecar);
+                self.notes_generation.set(None);
+            }
             if dual {
                 presentation.start_presenter();
             } else {
@@ -2288,7 +2261,7 @@ impl AppController {
             self.compiled_revision.set(None);
             self.compile_generation
                 .set(self.compile_generation.get().wrapping_add(1));
-            self.pending_compile_source.replace(None);
+            self.compile_pending.set(false);
             if path.ends_with(".typ") {
                 workspace.request_compile();
             }
@@ -2413,7 +2386,7 @@ impl AppController {
         self.compiled_revision.set(None);
         self.compile_generation
             .set(self.compile_generation.get().wrapping_add(1));
-        self.pending_compile_source.replace(None);
+        self.compile_pending.set(false);
         if let Some(workspace) = self.workspace.borrow().as_ref() {
             workspace.show_empty_project();
         }
@@ -2939,6 +2912,14 @@ impl AppController {
         });
     }
 
+    fn update_document_title(&self, project: &Project) {
+        let title = match self.current_file.borrow().as_deref() {
+            Some(path) => format!("{path} — {} — typsmthng", project.name()),
+            None => format!("{} — typsmthng", project.name()),
+        };
+        self.window.set_title(Some(&title));
+    }
+
     fn refresh_project_files(&self) {
         let Some(project) = self.project.borrow().clone() else {
             return;
@@ -2950,11 +2931,7 @@ impl AppController {
                 return;
             }
         };
-        let title = match self.current_file.borrow().as_deref() {
-            Some(path) => format!("{path} — {} — typsmthng", project.name()),
-            None => format!("{} — typsmthng", project.name()),
-        };
-        self.window.set_title(Some(&title));
+        self.update_document_title(&project);
         let main = project
             .resolve_main_file(self.current_file.borrow().as_deref())
             .ok();
@@ -3008,15 +2985,7 @@ impl AppController {
                 .borrow()
                 .as_ref()
                 .is_some_and(WorkspaceView::is_dirty);
-            if !event.is_directory
-                && current.as_deref() == Some(event.path.as_str())
-                && matches!(
-                    event.kind,
-                    ExternalEventKind::Changed
-                        | ExternalEventKind::Removed
-                        | ExternalEventKind::Renamed
-                )
-            {
+            if !event.is_directory && current.as_deref() == Some(event.path.as_str()) {
                 if let Some(destination) = event.renamed_to.as_ref() {
                     if !self.end_active_presentation() {
                         continue;
@@ -3033,7 +3002,9 @@ impl AppController {
                     if let Some(workspace) = self.workspace.borrow().as_ref() {
                         workspace.show_conflict(&event.path);
                     }
-                } else if event.kind == ExternalEventKind::Changed {
+                } else if event.fingerprint.is_some() {
+                    // An external atomic replacement can arrive as Added or
+                    // a one-sided rename even though the file still exists.
                     self.load_file(event.path);
                 } else if matches!(
                     event.kind,
@@ -3048,7 +3019,7 @@ impl AppController {
                     self.compiled_revision.set(None);
                     self.compile_generation
                         .set(self.compile_generation.get().wrapping_add(1));
-                    self.pending_compile_source.replace(None);
+                    self.compile_pending.set(false);
                     refresh_tree = true;
                     let fallback = self
                         .project
@@ -4699,7 +4670,7 @@ mod tests {
         workspace.request_compile();
         pump_until(&|| {
             !controller.compile_in_flight.get()
-                && controller.pending_compile_source.borrow().is_none()
+                && !controller.compile_pending.get()
                 && !workspace.is_dirty()
         });
         heartbeat.remove();

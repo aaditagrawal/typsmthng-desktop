@@ -1,9 +1,11 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::prelude::*;
+use typsmthng_gtk::backend::rendered_preview::PreparedPreview;
+
+use super::page_paintable::load_prepared;
 
 use super::model::{
     format_elapsed, presentation_command_for_key, AnnotationStroke, Blackout, NormalizedPoint,
@@ -24,10 +26,11 @@ enum PresentationRole {
 pub struct PresentationController {
     application: gtk::Application,
     owner: gtk::ApplicationWindow,
-    pages: Rc<RefCell<Vec<PathBuf>>>,
+    deck: Rc<RefCell<PreparedPreview>>,
     inline_notes: Rc<RefCell<Vec<String>>>,
     sidecar_notes: Rc<RefCell<Vec<String>>>,
-    rendered_notes: Rc<RefCell<Vec<Option<PathBuf>>>>,
+    ink_layers: Rc<RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>>>,
+    laser_layers: Rc<RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>>>,
     state: Rc<RefCell<PresentationState>>,
     windows: Rc<RefCell<Vec<gtk::ApplicationWindow>>>,
     audience_window: Rc<RefCell<Option<gtk::ApplicationWindow>>>,
@@ -60,10 +63,11 @@ impl PresentationController {
         Self {
             application: application.clone(),
             owner: owner.clone(),
-            pages: Rc::new(RefCell::new(Vec::new())),
+            deck: Rc::default(),
             inline_notes: Rc::new(RefCell::new(Vec::new())),
             sidecar_notes: Rc::new(RefCell::new(Vec::new())),
-            rendered_notes: Rc::new(RefCell::new(Vec::new())),
+            ink_layers: Rc::default(),
+            laser_layers: Rc::default(),
             state: Rc::new(RefCell::new(PresentationState::new(0))),
             windows: Rc::new(RefCell::new(Vec::new())),
             audience_window: Rc::new(RefCell::new(None)),
@@ -86,24 +90,23 @@ impl PresentationController {
         }
     }
 
-    pub fn set_deck(
-        &self,
-        pages: Vec<PathBuf>,
-        inline_notes: Vec<String>,
-        sidecar_notes: Vec<String>,
-        rendered_notes: Vec<Option<PathBuf>>,
-    ) {
-        let slide_count = pages.len();
-        self.pages.replace(pages);
-        self.rendered_notes.replace(rendered_notes);
-        self.inline_notes.replace(inline_notes);
-        if self.windows.borrow().is_empty() {
-            self.sidecar_notes.replace(sidecar_notes);
-        } else {
-            let mut live_notes = self.sidecar_notes.borrow_mut();
-            live_notes.resize(slide_count, String::new());
+    pub fn set_notes(&self, inline: Vec<String>, sidecar: Vec<String>) {
+        self.inline_notes.replace(inline);
+        self.sidecar_notes.replace(sidecar);
+    }
+
+    pub fn set_deck(&self, deck: PreparedPreview) {
+        let slide_count = deck.pages.len();
+        self.deck.replace(deck);
+        if self.window_count() == 0 {
+            return;
         }
+        // A recompile must not overwrite live edits with the last saved sidecar.
+        self.sidecar_notes
+            .borrow_mut()
+            .resize(slide_count, String::new());
         let mut state = self.state.borrow_mut();
+        state.finish_stroke();
         state.slide_count = slide_count;
         state.slide = state.slide.min(slide_count.saturating_sub(1));
         state.strokes.resize_with(slide_count, Vec::new);
@@ -124,7 +127,7 @@ impl PresentationController {
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages.borrow().len()
+        self.deck.borrow().pages.len()
     }
 
     pub fn window_count(&self) -> usize {
@@ -132,9 +135,6 @@ impl PresentationController {
     }
 
     pub fn start_single(&self) {
-        if !self.end() {
-            return;
-        }
         self.reset_session();
         let available_monitors = monitors();
         self.audience_monitor
@@ -146,9 +146,6 @@ impl PresentationController {
     }
 
     pub fn start_presenter(&self) {
-        if !self.end() {
-            return;
-        }
         self.reset_session();
         self.state.borrow_mut().notes_visible = true;
         let available_monitors = monitors();
@@ -189,6 +186,8 @@ impl PresentationController {
         self.audience_window.replace(None);
         self.presenter_window.replace(None);
         self.refreshers.borrow_mut().clear();
+        self.ink_layers.borrow_mut().clear();
+        self.laser_layers.borrow_mut().clear();
         let windows = self.windows.borrow_mut().drain(..).collect::<Vec<_>>();
         for window in windows {
             window.close();
@@ -199,7 +198,8 @@ impl PresentationController {
 
     fn reset_session(&self) {
         self.state
-            .replace(PresentationState::new(self.pages.borrow().len()));
+            .replace(PresentationState::new(self.page_count()));
+        self.annotation_color.set((1.0, 0.302, 0.0));
         self.number_buffer.replace(SlideNumberBuffer::default());
         self.scroll_accumulator.set(0.0);
         self.last_scroll_navigation.set(None);
@@ -226,12 +226,12 @@ impl PresentationController {
         self.refresh();
     }
 
-    pub fn next(&self) {
+    fn next(&self) {
         self.state.borrow_mut().next();
         self.refresh();
     }
 
-    pub fn previous(&self) {
+    fn previous(&self) {
         self.state.borrow_mut().previous();
         self.refresh();
     }
@@ -251,7 +251,7 @@ impl PresentationController {
             .build();
         window.add_css_class("presentation-shell");
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let stage = self.build_slide_stage();
+        let stage = self.build_slide_stage(role);
         let stage_refresh = stage.refresh.clone();
         root.append(&stage.root);
         window.set_child(Some(&root));
@@ -276,7 +276,7 @@ impl PresentationController {
         window
     }
 
-    fn build_slide_stage(&self) -> SlideStage {
+    fn build_slide_stage(&self, role: PresentationRole) -> SlideStage {
         let root = gtk::Overlay::new();
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -289,6 +289,13 @@ impl PresentationController {
         root.set_child(Some(&picture));
 
         let drawing = gtk::DrawingArea::new();
+        self.ink_layers.borrow_mut().push(drawing.downgrade());
+        drawing.set_focusable(true);
+        // Otherwise the first toolbar button consumes Space and Enter on launch.
+        drawing.connect_map(|drawing| {
+            drawing.grab_focus();
+        });
+        self.attach_navigation(&drawing);
         drawing.set_hexpand(true);
         drawing.set_vexpand(true);
         root.add_overlay(&drawing);
@@ -296,13 +303,20 @@ impl PresentationController {
         blackout.set_hexpand(true);
         blackout.set_vexpand(true);
         blackout.set_visible(false);
-        blackout.set_can_target(false);
-        root.add_overlay(&blackout);
+        // A click restores a blank projection even if the pen is active.
+        let restore = gtk::GestureClick::new();
+        restore.connect_released({
+            let controller = self.clone();
+            move |_, _, _, _| controller.next()
+        });
+        blackout.add_controller(restore);
         let laser = gtk::DrawingArea::new();
+        self.laser_layers.borrow_mut().push(laser.downgrade());
         laser.set_hexpand(true);
         laser.set_vexpand(true);
         laser.set_can_target(false);
         root.add_overlay(&laser);
+        root.add_overlay(&blackout);
         laser.set_draw_func({
             let state = self.state.clone();
             let picture = picture.clone();
@@ -327,7 +341,7 @@ impl PresentationController {
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion({
             let state = self.state.clone();
-            let controller = self.clone();
+            let layers = self.laser_layers.clone();
             let picture = picture.clone();
             move |motion_controller, x, y| {
                 if state.borrow().tool == PresentationTool::Laser {
@@ -341,23 +355,22 @@ impl PresentationController {
                         x,
                         y,
                     );
-                    controller.refresh();
+                    redraw(&layers);
                 }
             }
         });
         motion.connect_leave({
             let state = self.state.clone();
-            let controller = self.clone();
+            let layers = self.laser_layers.clone();
             move |_| {
-                state.borrow_mut().laser = None;
-                controller.refresh();
+                if state.borrow_mut().laser.take().is_some() {
+                    redraw(&layers);
+                }
             }
         });
         drawing.add_controller(motion);
 
-        let pending = Rc::new(RefCell::new(None::<AnnotationStroke>));
         drawing.set_draw_func({
-            let pending = pending.clone();
             let state = self.state.clone();
             let picture = picture.clone();
             move |_, cr, width, height| {
@@ -366,8 +379,7 @@ impl PresentationController {
                 let Some(strokes) = state.strokes.get(state.slide) else {
                     return;
                 };
-                let pending = pending.borrow();
-                for stroke in strokes.iter().chain(pending.iter()) {
+                for stroke in strokes.iter().chain(state.pending.iter()) {
                     if stroke.points.is_empty() {
                         continue;
                     }
@@ -411,12 +423,14 @@ impl PresentationController {
         drag.set_button(1);
         drag.connect_drag_begin({
             let state = self.state.clone();
-            let pending = pending.clone();
-            let drawing = drawing.clone();
             let picture = picture.clone();
             let annotation_color = self.annotation_color.clone();
             let controller = self.clone();
-            move |_, x, y| {
+            move |gesture, x, y| {
+                let Some(drawing) = gesture.widget().and_downcast::<gtk::DrawingArea>() else {
+                    return;
+                };
+                drawing.grab_focus();
                 let tool = state.borrow().tool;
                 if matches!(tool, PresentationTool::Pen | PresentationTool::Highlighter) {
                     let width = drawing.width() as f64;
@@ -433,11 +447,12 @@ impl PresentationController {
                         },
                     );
                     if let Some(point) = normalize_to_slide(&picture, width, height, x, y) {
-                        pending.replace(Some(AnnotationStroke {
+                        state.borrow_mut().pending = Some(AnnotationStroke {
                             tool,
                             color,
                             points: vec![point],
-                        }));
+                        });
+                        redraw(&controller.ink_layers);
                     }
                 } else if tool == PresentationTool::Eraser
                     && erase_stroke_at(&state, &picture, &drawing, x, y)
@@ -447,8 +462,6 @@ impl PresentationController {
             }
         });
         drag.connect_drag_update({
-            let pending = pending.clone();
-            let drawing = drawing.clone();
             let picture = picture.clone();
             let state = self.state.clone();
             let controller = self.clone();
@@ -456,32 +469,32 @@ impl PresentationController {
                 let Some((start_x, start_y)) = gesture.start_point() else {
                     return;
                 };
+                let Some(drawing) = gesture.widget().and_downcast::<gtk::DrawingArea>() else {
+                    return;
+                };
                 let width = drawing.width() as f64;
                 let height = drawing.height() as f64;
-                if let Some(stroke) = pending.borrow_mut().as_mut() {
+                let mut current = state.borrow_mut();
+                if let Some(stroke) = &mut current.pending {
                     if let Some(point) =
                         normalize_to_slide(&picture, width, height, start_x + dx, start_y + dy)
                     {
                         stroke.points.push(point);
+                        redraw(&controller.ink_layers);
                     }
-                } else if state.borrow().tool == PresentationTool::Eraser
-                    && erase_stroke_at(&state, &picture, &drawing, start_x + dx, start_y + dy)
-                {
-                    controller.refresh();
+                } else if current.tool == PresentationTool::Eraser {
+                    drop(current);
+                    if erase_stroke_at(&state, &picture, &drawing, start_x + dx, start_y + dy) {
+                        controller.refresh();
+                    }
                 }
-                drawing.queue_draw();
             }
         });
         drag.connect_drag_end({
             let state = self.state.clone();
-            let pending = pending.clone();
             let controller = self.clone();
             move |_, _, _| {
-                if let Some(stroke) = pending.borrow_mut().take() {
-                    let slide = state.borrow().slide;
-                    if let Some(strokes) = state.borrow_mut().strokes.get_mut(slide) {
-                        strokes.push(stroke);
-                    }
+                if state.borrow_mut().finish_stroke() {
                     controller.refresh();
                 }
             }
@@ -489,7 +502,7 @@ impl PresentationController {
         drawing.add_controller(drag);
 
         let refresh: Rc<dyn Fn()> = {
-            let pages = self.pages.clone();
+            let deck = self.deck.clone();
             let state = self.state.clone();
             let picture = picture.clone();
             let drawing = drawing.clone();
@@ -497,14 +510,16 @@ impl PresentationController {
             let laser = laser.clone();
             Rc::new(move || {
                 let state = state.borrow();
-                if let Some(path) = pages.borrow().get(state.slide) {
-                    if !super::page_paintable::is_file(&picture, path) {
-                        super::page_paintable::load(&picture, path);
-                    }
+                if let Some(page) = deck.borrow().pages.get(state.slide) {
+                    load_prepared(&picture, page);
                 } else {
                     picture.set_paintable(gtk::gdk::Paintable::NONE);
                 }
-                match state.blackout {
+                match if role == PresentationRole::Presenter {
+                    Blackout::None
+                } else {
+                    state.blackout
+                } {
                     Blackout::None => blackout.set_visible(false),
                     Blackout::Black => {
                         blackout.set_visible(true);
@@ -535,13 +550,16 @@ impl PresentationController {
             .build();
         window.add_css_class("presentation-shell");
         let overlay = gtk::Overlay::new();
-        overlay.set_child(Some(&self.build_slide_stage().root));
-
-        let notes = self.build_single_notes_panel();
-        notes.set_halign(gtk::Align::End);
-        notes.set_valign(gtk::Align::Fill);
-        notes.set_size_request(400, -1);
-        overlay.add_overlay(&notes);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.append(&self.build_slide_stage(PresentationRole::Single).root);
+        let notes = self.build_notes_panel();
+        // Keep the stage width stable even when the next slide is much wider.
+        let sidebar = gtk::Overlay::new();
+        sidebar.set_size_request(384, -1);
+        sidebar.add_overlay(&notes);
+        sidebar.set_visible(false);
+        content.append(&sidebar);
+        overlay.set_child(Some(&content));
 
         let hud = gtk::Revealer::new();
         hud.set_transition_type(gtk::RevealerTransitionType::Crossfade);
@@ -549,10 +567,30 @@ impl PresentationController {
         hud.set_halign(gtk::Align::Center);
         hud.set_valign(gtk::Align::End);
         hud.set_margin_bottom(18);
-        hud.set_margin_start(18);
-        hud.set_margin_end(18);
-        hud.set_child(Some(&self.build_toolbar(&window, PresentationRole::Single)));
+        hud.set_margin_start(8);
+        hud.set_margin_end(8);
+        let controls = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        controls.add_css_class("show-hud");
+        let (session, tools) = self.build_toolbar(&window, PresentationRole::Single);
+        controls.append(&session);
+        controls.append(&tools);
+        hud.set_child(Some(&controls));
         overlay.add_overlay(&hud);
+        self.refreshers.borrow_mut().push(Rc::new({
+            let state = self.state.clone();
+            let hud = hud.clone();
+            move || {
+                let state = state.borrow();
+                let blank = state.blackout != Blackout::None;
+                sidebar.set_visible(state.notes_visible && !blank);
+                hud.set_visible(!blank);
+                if state.notes_visible {
+                    hud.set_reveal_child(true);
+                }
+            }
+        }));
+        // Reserve room below the notes while the two control rows are pinned.
+        notes.set_margin_bottom(controls.measure(gtk::Orientation::Vertical, -1).0 + 30);
         window.set_child(Some(&overlay));
         self.attach_input(&window, PresentationRole::Single, Some(&hud));
         window.connect_close_request({
@@ -567,71 +605,94 @@ impl PresentationController {
         });
 
         let motion = gtk::EventControllerMotion::new();
+        let hud_hover = gtk::EventControllerMotion::new();
         motion.connect_motion({
             let controller = self.clone();
             let hud = hud.clone();
-            move |_, _, _| controller.poke_hud(&hud)
+            let hover = hud_hover.clone();
+            move |motion, _, y| {
+                // GTK can emit motion during a slide change with a stationary pointer.
+                // Only reveal the controls at the bottom edge of the projection.
+                let near_bottom = motion
+                    .widget()
+                    .is_some_and(|w| y >= f64::from(w.height() - 100));
+                if near_bottom && hud.is_visible() && !hover.contains_pointer() {
+                    controller.poke_hud(&hud);
+                }
+            }
         });
         overlay.add_controller(motion);
-        let hud_hover = gtk::EventControllerMotion::new();
         hud_hover.connect_enter({
             let controller = self.clone();
-            let hud = hud.clone();
-            move |_, _, _| controller.hold_hud(&hud)
+            move |motion, _, _| {
+                if let Some(hud) = motion.widget().and_downcast::<gtk::Revealer>() {
+                    controller.hold_hud(&hud);
+                }
+            }
         });
         hud_hover.connect_leave({
             let controller = self.clone();
-            let hud = hud.clone();
-            move |_| controller.poke_hud(&hud)
+            move |motion| {
+                if let Some(hud) = motion.widget().and_downcast::<gtk::Revealer>() {
+                    controller.poke_hud(&hud);
+                }
+            }
         });
         hud.add_controller(hud_hover);
         self.poke_hud(&hud);
         window
     }
 
-    fn build_single_notes_panel(&self) -> gtk::Box {
+    fn build_notes_panel(&self) -> gtk::Box {
         let aside = gtk::Box::new(gtk::Orientation::Vertical, 10);
         aside.add_css_class("notes");
         aside.set_margin_top(12);
         aside.set_margin_bottom(12);
         aside.set_margin_start(12);
         aside.set_margin_end(12);
-        let next_label = gtk::Label::new(Some("NEXT"));
-        next_label.add_css_class("eyebrow");
+        let next_label = gtk::Label::new(None);
+        next_label.add_css_class("heading");
         next_label.set_halign(gtk::Align::Start);
         aside.append(&next_label);
         let next_picture = gtk::Picture::new();
         next_picture.set_content_fit(gtk::ContentFit::Contain);
-        next_picture.set_size_request(340, 190);
-        aside.append(&next_picture);
+        let next_frame = gtk::AspectFrame::new(0.5, 0.5, 16.0 / 9.0, false);
+        next_frame.set_child(Some(&next_picture));
+        next_frame.set_size_request(230, 125);
+        next_frame.add_css_class("next-slide");
+        aside.append(&next_frame);
         let notes_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let notes_label = gtk::Label::new(Some("SPEAKER NOTES"));
-        notes_label.add_css_class("eyebrow");
+        let notes_label = gtk::Label::new(Some("Speaker notes"));
+        notes_label.add_css_class("heading");
         notes_label.set_halign(gtk::Align::Start);
         notes_label.set_hexpand(true);
-        let notes_smaller = gtk::Button::with_label("−");
-        notes_smaller.set_tooltip_text(Some("Smaller speaker notes"));
+        let notes_smaller = tool_button("list-remove-symbolic", "Smaller speaker notes");
+        notes_smaller.add_css_class("flat");
+        notes_smaller.set_focus_on_click(false);
         let notes_size = gtk::Label::new(Some(&self.note_font_size.get().to_string()));
         notes_size.add_css_class("mono");
-        let notes_larger = gtk::Button::with_label("+");
-        notes_larger.set_tooltip_text(Some("Larger speaker notes"));
+        let notes_larger = tool_button("list-add-symbolic", "Larger speaker notes");
+        notes_larger.add_css_class("flat");
+        notes_larger.set_focus_on_click(false);
         notes_header.append(&notes_label);
         notes_header.append(&notes_smaller);
         notes_header.append(&notes_size);
         notes_header.append(&notes_larger);
         aside.append(&notes_header);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let inline_note = gtk::Label::new(None);
         inline_note.set_wrap(true);
+        inline_note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         inline_note.set_halign(gtk::Align::Start);
         inline_note.add_css_class("muted");
         inline_note.add_css_class("speaker-notes-text");
-        aside.append(&inline_note);
+        text.append(&inline_note);
         let rendered_note = gtk::Picture::new();
         rendered_note.set_content_fit(gtk::ContentFit::Contain);
         rendered_note.set_can_shrink(true);
-        rendered_note.set_size_request(340, 190);
+        rendered_note.set_size_request(230, 160);
         rendered_note.set_visible(false);
-        aside.append(&rendered_note);
+        text.append(&rendered_note);
         let note_buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
         let note_view = gtk::TextView::with_buffer(&note_buffer);
         note_view.add_css_class("speaker-notes-text");
@@ -640,9 +701,25 @@ impl PresentationController {
         note_view.set_bottom_margin(10);
         note_view.set_left_margin(10);
         note_view.set_right_margin(10);
+        note_view.set_pixels_below_lines(3);
+        note_view.set_vexpand(true);
+        note_view.set_size_request(-1, 110);
+        let note_overlay = gtk::Overlay::new();
+        note_overlay.set_child(Some(&note_view));
+        let placeholder = gtk::Label::new(Some("Add speaker notes…"));
+        placeholder.add_css_class("speaker-notes-text");
+        placeholder.set_can_target(false);
+        placeholder.set_halign(gtk::Align::Start);
+        placeholder.set_valign(gtk::Align::Start);
+        placeholder.set_margin_start(10);
+        placeholder.set_margin_top(10);
+        placeholder.add_css_class("muted");
+        note_overlay.add_overlay(&placeholder);
+        text.append(&note_overlay);
         let note_scroll = gtk::ScrolledWindow::new();
+        note_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         note_scroll.set_vexpand(true);
-        note_scroll.set_child(Some(&note_view));
+        note_scroll.set_child(Some(&text));
         aside.append(&note_scroll);
 
         let notes_css = gtk::CssProvider::new();
@@ -657,10 +734,13 @@ impl PresentationController {
             })
         };
         gtk::style_context_add_provider_for_display(
-            &gtk::prelude::WidgetExt::display(&aside),
+            &aside.display(),
             &notes_css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
         );
+        aside.connect_destroy(move |aside| {
+            gtk::style_context_remove_provider_for_display(&aside.display(), &notes_css)
+        });
         apply_note_size();
         notes_smaller.connect_clicked({
             let note_font_size = self.note_font_size.clone();
@@ -696,6 +776,7 @@ impl PresentationController {
             let sidecar_notes = self.sidecar_notes.clone();
             let controller = self.clone();
             move |buffer| {
+                placeholder.set_visible(buffer.char_count() == 0);
                 if suppress_note_change.get() {
                     return;
                 }
@@ -715,31 +796,39 @@ impl PresentationController {
 
         let refresh: Rc<dyn Fn()> = {
             let state = self.state.clone();
-            let pages = self.pages.clone();
+            let deck = self.deck.clone();
             let inline_notes = self.inline_notes.clone();
             let sidecar_notes = self.sidecar_notes.clone();
-            let rendered_notes = self.rendered_notes.clone();
+            let displayed = Cell::new(None);
             let suppress_note_change = suppress_note_change.clone();
             let aside = aside.clone();
             Rc::new(move || {
                 let slide = state.borrow().slide;
                 aside.set_visible(state.borrow().notes_visible);
-                if let Some(path) = pages.borrow().get(slide + 1) {
-                    super::page_paintable::load(&next_picture, path);
+                if !state.borrow().notes_visible {
+                    return;
+                }
+                let deck = deck.borrow();
+                if let Some(page) = deck.pages.get(slide + 1) {
+                    next_label.set_text(&format!("Up next  ·  Slide {}", slide + 2));
+                    load_prepared(&next_picture, page);
+                    next_frame.set_visible(true);
                 } else {
+                    next_label.set_text("End of presentation");
+                    next_frame.set_visible(false);
                     next_picture.set_paintable(gtk::gdk::Paintable::NONE);
                 }
-                let note = sidecar_notes
-                    .borrow()
-                    .get(slide)
-                    .cloned()
-                    .unwrap_or_default();
-                let current = note_buffer
-                    .text(&note_buffer.start_iter(), &note_buffer.end_iter(), true)
-                    .to_string();
-                if current != note {
+                if displayed.replace(Some(slide)) != Some(slide) {
                     suppress_note_change.set(true);
-                    note_buffer.set_text(&note);
+                    note_buffer.set_text(
+                        sidecar_notes
+                            .borrow()
+                            .get(slide)
+                            .map(String::as_str)
+                            .unwrap_or_default(),
+                    );
+                    note_buffer.place_cursor(&note_buffer.start_iter());
+                    note_scroll.vadjustment().set_value(0.0);
                     suppress_note_change.set(false);
                 }
                 inline_note.set_label(
@@ -750,8 +839,8 @@ impl PresentationController {
                         .unwrap_or_default(),
                 );
                 inline_note.set_visible(!inline_note.label().is_empty());
-                if let Some(Some(path)) = rendered_notes.borrow().get(slide) {
-                    super::page_paintable::load(&rendered_note, path);
+                if let Some(Some(page)) = deck.rendered_notes.get(slide) {
+                    load_prepared(&rendered_note, page);
                     rendered_note.set_visible(true);
                 } else {
                     rendered_note.set_paintable(gtk::gdk::Paintable::NONE);
@@ -776,133 +865,15 @@ impl PresentationController {
         let console = gtk::Paned::new(gtk::Orientation::Horizontal);
         console.set_position(820);
         console.set_vexpand(true);
-        console.set_start_child(Some(&self.build_slide_stage().root));
-
-        let aside = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        aside.add_css_class("notes");
-        aside.set_margin_top(12);
-        aside.set_margin_bottom(12);
-        aside.set_margin_start(12);
-        aside.set_margin_end(12);
-        let next_label = gtk::Label::new(Some("NEXT"));
-        next_label.add_css_class("eyebrow");
-        next_label.set_halign(gtk::Align::Start);
-        aside.append(&next_label);
-        let next_picture = gtk::Picture::new();
-        next_picture.set_content_fit(gtk::ContentFit::Contain);
-        next_picture.set_size_request(340, 190);
-        aside.append(&next_picture);
-        let notes_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let notes_label = gtk::Label::new(Some("SPEAKER NOTES"));
-        notes_label.add_css_class("eyebrow");
-        notes_label.set_halign(gtk::Align::Start);
-        notes_label.set_hexpand(true);
-        let notes_smaller = gtk::Button::with_label("−");
-        notes_smaller.set_tooltip_text(Some("Smaller speaker notes"));
-        let notes_size = gtk::Label::new(Some(&self.note_font_size.get().to_string()));
-        notes_size.add_css_class("mono");
-        let notes_larger = gtk::Button::with_label("+");
-        notes_larger.set_tooltip_text(Some("Larger speaker notes"));
-        notes_header.append(&notes_label);
-        notes_header.append(&notes_smaller);
-        notes_header.append(&notes_size);
-        notes_header.append(&notes_larger);
-        aside.append(&notes_header);
-        let inline_note = gtk::Label::new(None);
-        inline_note.set_wrap(true);
-        inline_note.set_halign(gtk::Align::Start);
-        inline_note.add_css_class("muted");
-        inline_note.add_css_class("speaker-notes-text");
-        aside.append(&inline_note);
-        let rendered_note = gtk::Picture::new();
-        rendered_note.set_content_fit(gtk::ContentFit::Contain);
-        rendered_note.set_can_shrink(true);
-        rendered_note.set_size_request(340, 190);
-        rendered_note.set_visible(false);
-        aside.append(&rendered_note);
-        let note_buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
-        let note_view = gtk::TextView::with_buffer(&note_buffer);
-        note_view.add_css_class("speaker-notes-text");
-        note_view.set_wrap_mode(gtk::WrapMode::WordChar);
-        note_view.set_top_margin(10);
-        note_view.set_bottom_margin(10);
-        note_view.set_left_margin(10);
-        note_view.set_right_margin(10);
-        let note_scroll = gtk::ScrolledWindow::new();
-        note_scroll.set_vexpand(true);
-        note_scroll.set_child(Some(&note_view));
-        aside.append(&note_scroll);
-
-        let notes_css = gtk::CssProvider::new();
-        let apply_note_size: Rc<dyn Fn()> = {
-            let notes_css = notes_css.clone();
-            let note_font_size = self.note_font_size.clone();
-            Rc::new(move || {
-                notes_css.load_from_string(&format!(
-                    ".speaker-notes-text {{ font-size: {}px; }}",
-                    note_font_size.get()
-                ));
-            })
-        };
-        gtk::style_context_add_provider_for_display(
-            &gtk::prelude::WidgetExt::display(&window),
-            &notes_css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-        );
-        apply_note_size();
-        notes_smaller.connect_clicked({
-            let note_font_size = self.note_font_size.clone();
-            let save = self.save_note_font_size.clone();
-            let apply = apply_note_size.clone();
-            let label = notes_size.clone();
-            move |_| {
-                let size = note_font_size.get().saturating_sub(2).max(12);
-                note_font_size.set(size);
-                label.set_text(&size.to_string());
-                apply();
-                save(size);
-            }
-        });
-        notes_larger.connect_clicked({
-            let note_font_size = self.note_font_size.clone();
-            let save = self.save_note_font_size.clone();
-            let apply = apply_note_size.clone();
-            let label = notes_size.clone();
-            move |_| {
-                let size = (note_font_size.get() + 2).min(34);
-                note_font_size.set(size);
-                label.set_text(&size.to_string());
-                apply();
-                save(size);
-            }
-        });
-
-        let suppress_note_change = Rc::new(Cell::new(false));
-        note_buffer.connect_changed({
-            let suppress_note_change = suppress_note_change.clone();
-            let state = self.state.clone();
-            let sidecar_notes = self.sidecar_notes.clone();
-            let controller = self.clone();
-            move |buffer| {
-                if suppress_note_change.get() {
-                    return;
-                }
-                let text = buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
-                    .to_string();
-                let slide = state.borrow().slide;
-                let mut notes = sidecar_notes.borrow_mut();
-                if notes.len() <= slide {
-                    notes.resize(slide + 1, String::new());
-                }
-                notes[slide] = text.clone();
-                drop(notes);
-                controller.schedule_note_save(slide, text);
-            }
-        });
-        console.set_end_child(Some(&aside));
+        console.set_start_child(Some(
+            &self.build_slide_stage(PresentationRole::Presenter).root,
+        ));
+        console.set_end_child(Some(&self.build_notes_panel()));
+        console.set_shrink_end_child(false);
+        let (session, tools) = self.build_toolbar(&window, PresentationRole::Presenter);
+        root.append(&session);
         root.append(&console);
-        root.append(&self.build_toolbar(&window, PresentationRole::Presenter));
+        root.append(&tools);
         window.set_child(Some(&root));
         self.attach_input(&window, PresentationRole::Presenter, None);
         window.connect_close_request({
@@ -916,54 +887,6 @@ impl PresentationController {
             }
         });
 
-        let refresh: Rc<dyn Fn()> = {
-            let state = self.state.clone();
-            let pages = self.pages.clone();
-            let inline_notes = self.inline_notes.clone();
-            let sidecar_notes = self.sidecar_notes.clone();
-            let rendered_notes = self.rendered_notes.clone();
-            let suppress_note_change = suppress_note_change.clone();
-            let aside = aside.clone();
-            Rc::new(move || {
-                let slide = state.borrow().slide;
-                aside.set_visible(state.borrow().notes_visible);
-                if let Some(path) = pages.borrow().get(slide + 1) {
-                    super::page_paintable::load(&next_picture, path);
-                } else {
-                    next_picture.set_paintable(gtk::gdk::Paintable::NONE);
-                }
-                let note = sidecar_notes
-                    .borrow()
-                    .get(slide)
-                    .cloned()
-                    .unwrap_or_default();
-                let current = note_buffer
-                    .text(&note_buffer.start_iter(), &note_buffer.end_iter(), true)
-                    .to_string();
-                if current != note {
-                    suppress_note_change.set(true);
-                    note_buffer.set_text(&note);
-                    suppress_note_change.set(false);
-                }
-                inline_note.set_label(
-                    inline_notes
-                        .borrow()
-                        .get(slide)
-                        .map(String::as_str)
-                        .unwrap_or_default(),
-                );
-                inline_note.set_visible(!inline_note.label().is_empty());
-                if let Some(Some(path)) = rendered_notes.borrow().get(slide) {
-                    super::page_paintable::load(&rendered_note, path);
-                    rendered_note.set_visible(true);
-                } else {
-                    rendered_note.set_paintable(gtk::gdk::Paintable::NONE);
-                    rendered_note.set_visible(false);
-                }
-            })
-        };
-        refresh();
-        self.refreshers.borrow_mut().push(refresh);
         window
     }
 
@@ -975,24 +898,15 @@ impl PresentationController {
         pending.retain(|(pending_slide, _)| *pending_slide != slide);
         pending.push((slide, text));
         drop(pending);
-        let pending_note_save = self.pending_note_save.clone();
-        let pending_note_writes = self.pending_note_writes.clone();
-        let save_note = self.save_note.clone();
+        let controller = self.clone();
         let source = glib::timeout_add_local_once(Duration::from_millis(600), move || {
-            pending_note_save.borrow_mut().take();
-            let pending = std::mem::take(&mut *pending_note_writes.borrow_mut());
-            let mut failed = Vec::new();
-            for (slide, text) in pending {
-                if !save_note(slide, text.clone()) {
-                    failed.push((slide, text));
-                }
-            }
-            pending_note_writes.borrow_mut().extend(failed);
+            controller.pending_note_save.borrow_mut().take();
+            controller.flush_pending_note();
         });
         self.pending_note_save.replace(Some(source));
     }
 
-    pub fn flush_pending_note(&self) -> bool {
+    fn flush_pending_note(&self) -> bool {
         if let Some(source) = self.pending_note_save.borrow_mut().take() {
             source.remove();
         }
@@ -1023,7 +937,8 @@ impl PresentationController {
         let hud = hud.clone();
         let source = glib::timeout_add_local_once(Duration::from_millis(2600), move || {
             timeout_callback.borrow_mut().take();
-            if !state.borrow().notes_visible {
+            let state = state.borrow();
+            if !state.notes_visible || state.blackout != Blackout::None {
                 hud.set_reveal_child(false);
             }
         });
@@ -1034,8 +949,11 @@ impl PresentationController {
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion({
             let controller = self.clone();
-            let window = window.clone();
-            move |_, _, _| controller.poke_audience_cursor(&window)
+            move |motion, _, _| {
+                if let Some(window) = motion.widget().and_downcast::<gtk::ApplicationWindow>() {
+                    controller.poke_audience_cursor(&window);
+                }
+            }
         });
         window.add_controller(motion);
         self.poke_audience_cursor(window);
@@ -1090,23 +1008,31 @@ impl PresentationController {
         self.refresh();
     }
 
-    fn build_toolbar(&self, parent: &gtk::ApplicationWindow, role: PresentationRole) -> gtk::Box {
-        let toolbar = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        toolbar.add_css_class("presentation-toolbar");
+    fn build_toolbar(
+        &self,
+        parent: &gtk::ApplicationWindow,
+        role: PresentationRole,
+    ) -> (gtk::Box, gtk::Box) {
         let session_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let tools_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        toolbar.append(&session_row);
-        toolbar.append(&tools_row);
+        session_row.add_css_class("presentation-toolbar");
+        let tools_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        tools_row.add_css_class("presentation-toolbar");
+        tools_row.add_css_class("show-tools");
+        let output = gtk::Label::new(None);
+        output.add_css_class("audience-status");
+        output.set_visible(role == PresentationRole::Presenter);
         let previous = tool_button("go-previous-symbolic", "Previous slide");
         let next = tool_button("go-next-symbolic", "Next slide");
-        let slide = gtk::Label::new(Some("1 / 1"));
-        slide.add_css_class("mono");
+        let slide = gtk::Label::new(None);
+        slide.add_css_class("slide-position");
+        slide.set_tooltip_text(Some("Type a slide number and press Enter to jump"));
         let timer = gtk::Label::new(Some("00:00"));
-        timer.add_css_class("mono");
+        timer.add_css_class("show-timer");
         let clock = gtk::Label::new(Some("00:00"));
-        clock.add_css_class("mono");
+        clock.add_css_class("dim-label");
         let timer_toggle = tool_button("media-playback-pause-symbolic", "Pause / resume timer (T)");
         let timer_reset = tool_button("view-refresh-symbolic", "Reset timer (R)");
+        timer_reset.add_css_class("flat");
         let pointer = gtk::ToggleButton::with_label("Pointer");
         pointer.set_active(true);
         let laser = gtk::ToggleButton::with_label("Laser");
@@ -1121,11 +1047,13 @@ impl PresentationController {
             "Orange", "Yellow", "Green", "Blue", "Pink", "Black", "White",
         ]);
         colors.set_tooltip_text(Some("Annotation colour"));
+        let undo = tool_button("edit-undo-symbolic", "Undo last stroke (Ctrl+Z)");
         let clear = tool_button("edit-clear-all-symbolic", "Clear slide annotations (C)");
         let black = gtk::ToggleButton::with_label("Black");
         let white = gtk::ToggleButton::with_label("White");
-        let grid = gtk::Button::with_label("Grid");
+        let grid = tool_button("view-grid-symbolic", "Slide grid (G)");
         let notes = gtk::ToggleButton::with_label("Notes");
+        notes.set_tooltip_text(Some("Toggle speaker notes and next slide (S)"));
         let audience_toggle = gtk::Button::with_label("Close audience");
         audience_toggle.set_visible(role == PresentationRole::Presenter);
         let display_labels = monitor_labels();
@@ -1134,17 +1062,21 @@ impl PresentationController {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let displays = gtk::DropDown::from_strings(&display_label_refs);
+        displays.set_visible(display_labels.len() > 1);
         displays.set_selected(self.audience_monitor.get().unwrap_or(0) as u32);
         displays.set_tooltip_text(Some("Audience display"));
         let exit = gtk::Button::with_label("End show");
         exit.add_css_class("destructive-action");
-        // Keep session controls and drawing tools in separate compact rows.
-        // The former single line forced presenter windows wider than a laptop display.
+        let clock_icon = gtk::Image::from_icon_name("preferences-system-time-symbolic");
+        clock_icon.add_css_class("dim-label");
+        clock_icon.set_margin_start(8);
         for widget in [
-            timer.upcast_ref::<gtk::Widget>(),
-            clock.upcast_ref(),
+            output.upcast_ref::<gtk::Widget>(),
+            timer.upcast_ref(),
             timer_toggle.upcast_ref(),
             timer_reset.upcast_ref(),
+            clock_icon.upcast_ref(),
+            clock.upcast_ref(),
         ] {
             session_row.append(widget);
         }
@@ -1172,98 +1104,82 @@ impl PresentationController {
             (&white, "weather-clear-symbolic", "White screen (W)"),
         ] {
             button.set_icon_name(icon);
+            button.add_css_class("flat");
             button.set_tooltip_text(Some(hint));
         }
-        slide.set_width_chars(9);
+        slide.set_width_chars(8);
         timer.set_tooltip_text(Some("Elapsed time"));
         clock.set_tooltip_text(Some("Local time"));
+        let left_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let right_gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        left_gap.set_hexpand(true);
+        right_gap.set_hexpand(true);
+        let drawing_tools = gtk::Box::new(gtk::Orientation::Horizontal, 1);
+        drawing_tools.add_css_class("drawing-tools");
+        for tool in [&pointer, &laser, &pen, &highlighter, &eraser] {
+            tool.set_focus_on_click(false);
+            drawing_tools.append(tool);
+        }
+        for button in [&previous, &next, &undo, &clear, &grid] {
+            button.add_css_class("flat");
+        }
         for widget in [
+            grid.upcast_ref::<gtk::Widget>(),
             previous.upcast_ref::<gtk::Widget>(),
             slide.upcast_ref(),
             next.upcast_ref(),
-            pointer.upcast_ref(),
-            laser.upcast_ref(),
-            pen.upcast_ref(),
-            highlighter.upcast_ref(),
-            eraser.upcast_ref(),
+            left_gap.upcast_ref(),
+            drawing_tools.upcast_ref(),
             colors.upcast_ref(),
+            undo.upcast_ref(),
             clear.upcast_ref(),
+            right_gap.upcast_ref(),
             black.upcast_ref(),
             white.upcast_ref(),
-            grid.upcast_ref(),
             notes.upcast_ref(),
         ] {
             tools_row.append(widget);
         }
-        previous.connect_clicked({
+        for row in [&session_row, &tools_row] {
+            let mut child = row.first_child();
+            while let Some(widget) = child {
+                widget.set_focus_on_click(false);
+                child = widget.next_sibling();
+            }
+        }
+        for (button, command) in [
+            (&previous, PresentationCommand::Previous),
+            (&next, PresentationCommand::Next),
+            (laser.upcast_ref(), PresentationCommand::ToggleLaser),
+            (pen.upcast_ref(), PresentationCommand::TogglePen),
+            (
+                highlighter.upcast_ref(),
+                PresentationCommand::ToggleHighlighter,
+            ),
+            (eraser.upcast_ref(), PresentationCommand::ToggleEraser),
+            (&undo, PresentationCommand::UndoStroke),
+            (&clear, PresentationCommand::ClearAnnotations),
+            (black.upcast_ref(), PresentationCommand::ToggleBlack),
+            (white.upcast_ref(), PresentationCommand::ToggleWhite),
+            (&timer_toggle, PresentationCommand::ToggleTimer),
+            (&timer_reset, PresentationCommand::ResetTimer),
+            (&grid, PresentationCommand::ToggleGrid),
+            (notes.upcast_ref(), PresentationCommand::ToggleNotes),
+            (&exit, PresentationCommand::Exit),
+        ] {
             let controller = self.clone();
-            move |_| controller.previous()
-        });
-        next.connect_clicked({
-            let controller = self.clone();
-            move |_| controller.next()
-        });
+            let parent = parent.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(parent) = parent.upgrade() {
+                    controller.apply_command(command, &parent, role);
+                }
+            });
+        }
         pointer.connect_clicked({
             let state = self.state.clone();
             let controller = self.clone();
             move |_| {
                 state.borrow_mut().tool = PresentationTool::Pointer;
-                controller.refresh();
-            }
-        });
-        laser.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let mut state = state.borrow_mut();
-                state.tool = if state.tool == PresentationTool::Laser {
-                    PresentationTool::Pointer
-                } else {
-                    PresentationTool::Laser
-                };
-                drop(state);
-                controller.refresh();
-            }
-        });
-        pen.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let mut state = state.borrow_mut();
-                state.tool = if state.tool == PresentationTool::Pen {
-                    PresentationTool::Pointer
-                } else {
-                    PresentationTool::Pen
-                };
-                drop(state);
-                controller.refresh();
-            }
-        });
-        highlighter.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let mut state = state.borrow_mut();
-                state.tool = if state.tool == PresentationTool::Highlighter {
-                    PresentationTool::Pointer
-                } else {
-                    PresentationTool::Highlighter
-                };
-                drop(state);
-                controller.refresh();
-            }
-        });
-        eraser.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let mut state = state.borrow_mut();
-                state.tool = if state.tool == PresentationTool::Eraser {
-                    PresentationTool::Pointer
-                } else {
-                    PresentationTool::Eraser
-                };
-                drop(state);
                 controller.refresh();
             }
         });
@@ -1281,73 +1197,9 @@ impl PresentationController {
                 });
             }
         });
-        clear.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let slide = state.borrow().slide;
-                if let Some(strokes) = state.borrow_mut().strokes.get_mut(slide) {
-                    strokes.clear();
-                }
-                controller.refresh();
-            }
-        });
-        black.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let blackout = state.borrow().blackout;
-                state.borrow_mut().blackout = if blackout == Blackout::Black {
-                    Blackout::None
-                } else {
-                    Blackout::Black
-                };
-                controller.refresh();
-            }
-        });
-        white.connect_clicked({
-            let state = self.state.clone();
-            let controller = self.clone();
-            move |_| {
-                let blackout = state.borrow().blackout;
-                state.borrow_mut().blackout = if blackout == Blackout::White {
-                    Blackout::None
-                } else {
-                    Blackout::White
-                };
-                controller.refresh();
-            }
-        });
-        timer_toggle.connect_clicked({
-            let controller = self.clone();
-            move |_| {
-                controller.state.borrow_mut().toggle_timer();
-                controller.refresh();
-            }
-        });
-        timer_reset.connect_clicked({
-            let controller = self.clone();
-            move |_| {
-                controller.state.borrow_mut().reset_timer();
-                controller.refresh();
-            }
-        });
-        grid.connect_clicked({
-            let controller = self.clone();
-            let parent = parent.clone();
-            move |_| controller.show_grid(&parent)
-        });
-        notes.connect_clicked({
-            let controller = self.clone();
-            move |_| {
-                let visible = controller.state.borrow().notes_visible;
-                controller.state.borrow_mut().notes_visible = !visible;
-                controller.refresh();
-            }
-        });
         displays.connect_selected_notify({
             let controller = self.clone();
-            let parent = parent.clone();
+            let parent = parent.downgrade();
             move |chooser| {
                 let selected = chooser.selected() as usize;
                 let available = monitors();
@@ -1357,7 +1209,7 @@ impl PresentationController {
                             window.fullscreen_on_monitor(monitor);
                             controller.audience_monitor.set(Some(selected));
                         }
-                    } else {
+                    } else if let Some(parent) = parent.upgrade() {
                         parent.fullscreen_on_monitor(monitor);
                         controller.audience_monitor.set(Some(selected));
                     }
@@ -1375,43 +1227,30 @@ impl PresentationController {
                 }
             }
         });
-        exit.connect_clicked({
-            let controller = self.clone();
-            move |_| {
-                controller.end();
+        let state = self.state.clone();
+        let update_time: RefreshCallback = Rc::new({
+            let timer = timer.clone();
+            move || {
+                let state = state.borrow();
+                timer.set_text(&format_elapsed(state.elapsed()));
+                clock.set_text(&glib::DateTime::now_local().map_or_else(
+                    |_| "--:--".to_string(),
+                    |now| {
+                        now.format("%H:%M")
+                            .map_or_else(|_| "--:--".into(), |v| v.into())
+                    },
+                ));
             }
         });
-
-        let state = self.state.clone();
-        let slide_copy = slide.clone();
-        let timer_copy = timer.clone();
-        let clock_copy = clock.clone();
-        let timer_toggle_copy = timer_toggle.clone();
-        let timer_source = glib::timeout_add_local(Duration::from_millis(250), move || {
-            let state = state.borrow();
-            slide_copy.set_text(&format!(
-                "{} / {}",
-                (state.slide + 1).min(state.slide_count),
-                state.slide_count
-            ));
-            timer_copy.set_text(&format_elapsed(state.elapsed()));
-            timer_toggle_copy.set_icon_name(if state.timer_running {
-                "media-playback-pause-symbolic"
-            } else {
-                "media-playback-start-symbolic"
-            });
-            clock_copy.set_text(&glib::DateTime::now_local().map_or_else(
-                |_| "--:--".to_string(),
-                |now| {
-                    now.format("%H:%M")
-                        .map_or_else(|_| "--:--".into(), |v| v.into())
-                },
-            ));
+        let tick = update_time.clone();
+        let timer_source = glib::timeout_add_local(Duration::from_secs(1), move || {
+            tick();
             glib::ControlFlow::Continue
         });
         self.timers.borrow_mut().push(timer_source);
         let refresh: Rc<dyn Fn()> = {
             let state = self.state.clone();
+            let number = self.number_buffer.clone();
             let pointer = pointer.clone();
             let laser = laser.clone();
             let pen = pen.clone();
@@ -1423,7 +1262,45 @@ impl PresentationController {
             let audience_toggle = audience_toggle.clone();
             let audience_window = self.audience_window.clone();
             Rc::new(move || {
+                update_time();
                 let state = state.borrow();
+                let position = (state.slide + 1).min(state.slide_count);
+                let number = number.borrow();
+                if number.display().is_empty() {
+                    slide.set_text(&format!("{position} / {}", state.slide_count));
+                    slide.remove_css_class("accent");
+                } else {
+                    slide.set_text(&format!("Go to {}", number.display()));
+                    slide.add_css_class("accent");
+                }
+                let blank = state.blackout != Blackout::None;
+                previous.set_sensitive(blank || state.slide > 0);
+                next.set_sensitive(blank || position < state.slide_count);
+                let has_ink = state
+                    .strokes
+                    .get(state.slide)
+                    .is_some_and(|strokes| !strokes.is_empty());
+                undo.set_sensitive(has_ink);
+                clear.set_sensitive(has_ink);
+                if state.timer_running {
+                    timer_toggle.set_icon_name("media-playback-pause-symbolic");
+                    timer.remove_css_class("warning");
+                } else {
+                    timer_toggle.set_icon_name("media-playback-start-symbolic");
+                    timer.add_css_class("warning");
+                }
+                let live = audience_window.borrow().is_some();
+                output.set_text(match (live, state.blackout) {
+                    (false, _) => "Audience off",
+                    (true, Blackout::None) => "●  Live",
+                    (true, Blackout::Black) => "Black screen",
+                    (true, Blackout::White) => "White screen",
+                });
+                if live && !blank {
+                    output.add_css_class("on-air");
+                } else {
+                    output.remove_css_class("on-air");
+                }
                 pointer.set_active(state.tool == PresentationTool::Pointer);
                 laser.set_active(state.tool == PresentationTool::Laser);
                 pen.set_active(state.tool == PresentationTool::Pen);
@@ -1441,7 +1318,7 @@ impl PresentationController {
         };
         refresh();
         self.refreshers.borrow_mut().push(refresh);
-        toolbar
+        (session_row, tools_row)
     }
 
     fn show_grid(&self, parent: &gtk::ApplicationWindow) {
@@ -1450,12 +1327,14 @@ impl PresentationController {
             .transient_for(parent)
             .modal(true)
             .default_width(900)
-            .default_height(640)
-            .hide_on_close(true)
+            .destroy_with_parent(true)
             .build();
         super::dismiss_on_escape(&window);
         let flow = gtk::FlowBox::new();
         flow.set_selection_mode(gtk::SelectionMode::None);
+        flow.set_homogeneous(true);
+        flow.set_max_children_per_line(3);
+        flow.set_valign(gtk::Align::Start);
         flow.set_column_spacing(12);
         flow.set_row_spacing(12);
         flow.set_margin_top(16);
@@ -1473,7 +1352,7 @@ impl PresentationController {
                     .collect::<Vec<_>>(),
             )
         };
-        for (index, page) in self.pages.borrow().iter().enumerate() {
+        for (index, page) in self.deck.borrow().pages.iter().enumerate() {
             let button = gtk::Button::new();
             if index == current_slide {
                 button.add_css_class("annotation-active");
@@ -1481,29 +1360,43 @@ impl PresentationController {
             }
             let cell = gtk::Box::new(gtk::Orientation::Vertical, 5);
             let picture = gtk::Picture::new();
-            super::page_paintable::load(&picture, page);
+            load_prepared(&picture, page);
             picture.set_content_fit(gtk::ContentFit::Contain);
-            picture.set_size_request(210, 118);
-            cell.append(&picture);
-            cell.append(&gtk::Label::new(Some(&(index + 1).to_string())));
-            if annotated_slides.get(index).copied().unwrap_or(false) {
-                let annotated = gtk::Label::new(Some("ANNOTATED"));
-                annotated.add_css_class("eyebrow");
-                cell.append(&annotated);
+            // A full-size page's natural width would force one column per row.
+            let thumbnail = gtk::Overlay::new();
+            thumbnail.set_size_request(210, 134);
+            thumbnail.add_overlay(&picture);
+            cell.append(&thumbnail);
+            let mut label = format!("Slide {}", index + 1);
+            if index == current_slide {
+                label.push_str(" · Current");
             }
+            if annotated_slides.get(index).copied().unwrap_or(false) {
+                label.push_str(" · Annotated");
+            }
+            cell.append(&gtk::Label::new(Some(&label)));
             button.set_child(Some(&cell));
             button.connect_clicked({
                 let controller = self.clone();
-                let window = window.clone();
+                let window = window.downgrade();
                 move |_| {
                     controller.state.borrow_mut().goto(index);
                     controller.refresh();
-                    window.close();
+                    if let Some(window) = window.upgrade() {
+                        window.close();
+                    }
                 }
             });
+            if index == current_slide {
+                button.connect_map(|button| {
+                    button.grab_focus();
+                });
+            }
             flow.insert(&button, -1);
         }
         let scroll = gtk::ScrolledWindow::new();
+        scroll.set_propagate_natural_height(true);
+        scroll.set_max_content_height(640);
         scroll.set_child(Some(&flow));
         window.set_child(Some(&scroll));
         window.present();
@@ -1515,77 +1408,99 @@ impl PresentationController {
         role: PresentationRole,
         hud: Option<&gtk::Revealer>,
     ) {
-        let base_title = window.title().unwrap_or_default().to_string();
-        let hud = hud.cloned();
+        let (undo, primary) = gtk::accelerator_parse("<Primary>z").expect("undo shortcut");
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed({
             let controller = self.clone();
-            let window = window.clone();
-            let base_title = base_title.clone();
-            let hud = hud.clone();
+            let window = window.downgrade();
+            let hud = hud.cloned();
             move |_, key, _, modifiers| {
-                if let Some(hud) = &hud {
-                    controller.poke_hud(hud);
+                let Some(window) = window.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|widget| widget.is::<gtk::TextView>())
+                {
+                    if key == gtk::gdk::Key::Escape {
+                        gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+                        return glib::Propagation::Stop;
+                    }
+                    return glib::Propagation::Proceed;
+                }
+                if key.to_lower() == undo
+                    && (modifiers & gtk::accelerator_get_default_mod_mask()) == primary
+                {
+                    controller.apply_command(PresentationCommand::UndoStroke, &window, role);
+                    return glib::Propagation::Stop;
                 }
                 if modifiers.intersects(
                     gtk::gdk::ModifierType::CONTROL_MASK
                         | gtk::gdk::ModifierType::ALT_MASK
                         | gtk::gdk::ModifierType::META_MASK
                         | gtk::gdk::ModifierType::SUPER_MASK,
-                ) || gtk::prelude::GtkWindowExt::focus(&window)
-                    .is_some_and(|widget| widget.is::<gtk::TextView>())
-                {
+                ) {
                     return glib::Propagation::Proceed;
                 }
                 let name = key.name().map(|name| name.to_string()).unwrap_or_default();
+                let command = presentation_command_for_key(&name);
+                // Keep the projected slide clear when navigating from the keyboard.
+                if let Some(hud) = &hud {
+                    if !matches!(
+                        command,
+                        Some(
+                            PresentationCommand::Next
+                                | PresentationCommand::Previous
+                                | PresentationCommand::First
+                                | PresentationCommand::Last
+                        )
+                    ) {
+                        controller.poke_hud(hud);
+                    }
+                }
                 if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK)
                     && (name == "space" || name == "Return")
                 {
                     controller.previous();
                     return glib::Propagation::Stop;
                 }
-                if name.len() == 1 && name.as_bytes()[0].is_ascii_digit() {
-                    controller
-                        .number_buffer
-                        .borrow_mut()
-                        .push_digit(name.chars().next().unwrap_or('0'));
+                if let Some(digit) = key.to_unicode().filter(char::is_ascii_digit) {
+                    gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+                    controller.number_buffer.borrow_mut().push_digit(digit);
                     if let Some(timeout) = controller.number_timeout.borrow_mut().take() {
                         timeout.remove();
                     }
-                    window.set_title(Some(&format!(
-                        "Go to slide {} — typsmthng",
-                        controller.number_buffer.borrow().display()
-                    )));
-                    let number_buffer = controller.number_buffer.clone();
-                    let number_timeout = controller.number_timeout.clone();
-                    let number_timeout_callback = number_timeout.clone();
-                    let window = window.clone();
-                    let base_title = base_title.clone();
+                    controller.refresh();
+                    let on_timeout = controller.clone();
                     let timeout =
                         glib::timeout_add_local_once(Duration::from_millis(1800), move || {
-                            number_buffer.borrow_mut().clear();
-                            window.set_title(Some(&base_title));
-                            number_timeout_callback.replace(None);
+                            on_timeout.number_timeout.borrow_mut().take();
+                            on_timeout.number_buffer.borrow_mut().clear();
+                            on_timeout.refresh();
                         });
-                    number_timeout.replace(Some(timeout));
+                    controller.number_timeout.replace(Some(timeout));
                     return glib::Propagation::Stop;
                 }
-                if name == "Return" && !controller.number_buffer.borrow().display().is_empty() {
+                if !controller.number_buffer.borrow().display().is_empty() {
                     if let Some(timeout) = controller.number_timeout.borrow_mut().take() {
                         timeout.remove();
                     }
-                    if let Some(slide) = controller
-                        .number_buffer
-                        .borrow_mut()
-                        .commit(controller.state.borrow().slide_count)
-                    {
-                        controller.state.borrow_mut().goto(slide);
+                    let count = controller.page_count();
+                    let slide = controller.number_buffer.borrow_mut().commit(count);
+                    if matches!(
+                        name.as_str(),
+                        "Return" | "KP_Enter" | "Escape" | "BackSpace"
+                    ) {
+                        if matches!(name.as_str(), "Return" | "KP_Enter") {
+                            if let Some(slide) = slide {
+                                controller.state.borrow_mut().goto(slide);
+                            }
+                        }
                         controller.refresh();
+                        return glib::Propagation::Stop;
                     }
-                    window.set_title(Some(&base_title));
-                    return glib::Propagation::Stop;
+                    controller.refresh();
                 }
-                let Some(command) = presentation_command_for_key(&name) else {
+                let Some(command) = command else {
                     return glib::Propagation::Proceed;
                 };
                 controller.apply_command(command, &window, role);
@@ -1593,17 +1508,13 @@ impl PresentationController {
             }
         });
         window.add_controller(keys);
+    }
 
+    fn attach_navigation(&self, stage: &gtk::DrawingArea) {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         scroll.connect_scroll({
             let controller = self.clone();
-            let window = window.clone();
             move |_, _, dy| {
-                if gtk::prelude::GtkWindowExt::focus(&window)
-                    .is_some_and(|widget| widget.is::<gtk::TextView>())
-                {
-                    return glib::Propagation::Proceed;
-                }
                 let now = std::time::Instant::now();
                 if controller
                     .last_scroll_navigation
@@ -1626,9 +1537,10 @@ impl PresentationController {
                 glib::Propagation::Stop
             }
         });
-        window.add_controller(scroll);
+        stage.add_controller(scroll);
 
         let click = gtk::GestureClick::new();
+        click.set_button(0);
         click.connect_released({
             let controller = self.clone();
             move |gesture, _, _, _| {
@@ -1642,7 +1554,7 @@ impl PresentationController {
                 }
             }
         });
-        window.add_controller(click);
+        stage.add_controller(click);
     }
 
     fn apply_command(
@@ -1702,7 +1614,9 @@ impl PresentationController {
                     PresentationTool::Eraser
                 }
             }
+            PresentationCommand::UndoStroke => state.undo_stroke(),
             PresentationCommand::ClearAnnotations => {
+                state.pending = None;
                 let slide = state.slide;
                 if let Some(strokes) = state.strokes.get_mut(slide) {
                     strokes.clear();
@@ -1749,6 +1663,16 @@ impl PresentationController {
         drop(state);
         self.refresh();
     }
+}
+
+fn redraw(layers: &RefCell<Vec<glib::WeakRef<gtk::DrawingArea>>>) {
+    layers.borrow_mut().retain(|weak| {
+        let Some(layer) = weak.upgrade() else {
+            return false;
+        };
+        layer.queue_draw();
+        true
+    });
 }
 
 struct SlideStage {
